@@ -132,6 +132,17 @@ def _excluded_worktree_path(root: Path, rules: IgnoreRules, path: str) -> bool:
     return not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or is_reparse_point(info)
 
 
+def _fallback_identity(root: Path) -> list[str]:
+    args = []
+    for key, default in (("user.name", "overleaf-mcp"), ("user.email", "overleaf-mcp@local")):
+        code, value, err = _run_git(["config", "--get", key], root)
+        if code not in (0, 1):
+            raise SyncError(f"could not read Git {key}: {err.strip()}")
+        if not value.strip():
+            args.extend(["-c", f"{key}={default}"])
+    return args
+
+
 def push_to_overleaf(
     project_root: Path, git_url: str, git_token: str, message: str,
     cookie_path: str | None = None,
@@ -176,8 +187,7 @@ def push_to_overleaf(
             )
             _git(
                 project_root,
-                ["-c", "user.email=overleaf-mcp@local", "-c", "user.name=overleaf-mcp",
-                 "commit", "-m", message],
+                [*_fallback_identity(project_root), "commit", "-m", message],
                 "git commit",
             )
 
@@ -211,16 +221,29 @@ def overleaf_status(
                 return fail("configured Git credentials are required to refresh status")
             remote, ref = _upstream(project_root, git_url)
             comparison = _fetch(project_root, remote, ref, git_token)
-        status = _git(project_root, ["status", "--porcelain"], "git status")
+        status = _git(project_root, ["status", "--porcelain=v1", "-z"], "git status")
         code_b, branch, _ = _run_git(["symbolic-ref", "--quiet", "--short", "HEAD"], project_root)
         code_ab, counts, _ = _run_git(
             ["rev-list", "--left-right", "--count", f"HEAD...{comparison}"], project_root,
         )
         ahead, behind = map(int, counts.split()) if code_ab == 0 else (None, None)
+        changed = []
+        renames = []
+        records = iter(status.split("\0"))
+        for record in records:
+            if not record:
+                continue
+            state, destination = record[:2], record[3:]
+            changed.append(destination)
+            if "R" in state or "C" in state:
+                # Porcelain v1 -z emits the destination before the original path.
+                original = next(records)
+                if "R" in state:
+                    renames.append({"from": original, "to": destination})
         return ok({
-            "dirty": bool(status.strip()), "branch": branch.strip() if code_b == 0 else None,
+            "dirty": bool(changed), "branch": branch.strip() if code_b == 0 else None,
             "ahead": ahead, "behind": behind, "tracking_ref_refreshed": refresh,
-            "changed_files": [line[3:] for line in status.splitlines() if line.strip()],
+            "changed_files": changed, "renamed_files": renames,
         })
     except (OSError, subprocess.TimeoutExpired, SyncError) as err:
         return fail(str(err))

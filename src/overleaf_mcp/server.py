@@ -11,6 +11,7 @@ from overleaf_mcp.tools.check_math import check_math as _check_math
 from overleaf_mcp.tools.check_packages import check_packages as _check_packages
 from overleaf_mcp.tools.check_refs import find_unused_labels_and_refs as _find_unused
 from overleaf_mcp.tools.check_tables import check_table as _check_table, suggest_table_fix as _suggest_table_fix
+from overleaf_mcp.tools.compile import LaTeXEngine
 from overleaf_mcp.tools.compile import compile_file as _compile_file
 from overleaf_mcp.tools.explain_log import explain_log as _explain_log
 from overleaf_mcp.tools.files import list_tex_files, read_tex_file, write_tex_file
@@ -29,6 +30,7 @@ from overleaf_mcp.tools.project_sync import ConflictResolution, SyncAction, sync
 from overleaf_mcp.tools.structure import get_project_structure as _get_project_structure
 from overleaf_mcp.tools.zip_bridge import export_overleaf_zip as _export_zip
 from overleaf_mcp.tools.zip_bridge import import_overleaf_zip as _import_zip
+from overleaf_mcp.tools.sync_files import SyncError, workspace_file
 from overleaf_mcp.types import fail
 
 
@@ -59,19 +61,19 @@ def build_server(env: Mapping[str, str]) -> tuple[FastMCP, Config, list[str]]:
 
     @_register("list_tex_files", "List .tex/.bib/.cls/.sty files in the project.")
     def _list_tex_files() -> dict:
-        return list_tex_files(config.project_root).model_dump()
+        return list_tex_files(config.project_root, config.ols_cookie_path).model_dump()
 
     @_register("read_tex_file", "Read a .tex file; returns content and line count.")
     def _read_tex_file(path: str) -> dict:
-        return read_tex_file(config.project_root, path).model_dump()
+        return read_tex_file(config.project_root, path, config.ols_cookie_path).model_dump()
 
     @_register("write_tex_file", "Atomically write content to a file.")
     def _write_tex_file(path: str, content: str) -> dict:
-        return write_tex_file(config.project_root, path, content).model_dump()
+        return write_tex_file(config.project_root, path, content, config.ols_cookie_path).model_dump()
 
     @_register("format_file", "Run latexindent on a file, modifying it in place.")
     def _format_file(path: str) -> dict:
-        return format_file(config.project_root, path).model_dump()
+        return format_file(config.project_root, path, config.ols_cookie_path).model_dump()
 
     @_register("format_snippet", "Format a LaTeX snippet without touching disk.")
     def _format_snippet(code: str) -> dict:
@@ -79,21 +81,21 @@ def build_server(env: Mapping[str, str]) -> tuple[FastMCP, Config, list[str]]:
 
     @_register("check_formatting", "Dry-run latexindent; return unified diff.")
     def _check_formatting(path: str) -> dict:
-        return check_formatting(config.project_root, path).model_dump()
+        return check_formatting(config.project_root, path, config.ols_cookie_path).model_dump()
 
     @_register("lint_file", "Run chktex; return structured warnings.")
     def _lint_file(path: str) -> dict:
-        return lint_file(config.project_root, path).model_dump()
+        return lint_file(config.project_root, path, config.ols_cookie_path).model_dump()
 
     def _read_rel(path: str) -> tuple[bool, dict]:
-        r = read_tex_file(config.project_root, path)
+        r = read_tex_file(config.project_root, path, config.ols_cookie_path)
         if not r.ok:
             return False, r.model_dump()
         return True, {"file": path, "content": r.data["content"]}
 
     @_register("get_project_structure", "Detect main file, sections, bib, inputs, classes.")
     def _t_get_project_structure() -> dict:
-        return _get_project_structure(config.project_root).model_dump()
+        return _get_project_structure(config.project_root, config.ols_cookie_path).model_dump()
 
     @_register("check_math", "Check math for brackets, \\left/\\right, align column drift.")
     def _t_check_math(path: str) -> dict:
@@ -132,29 +134,32 @@ def build_server(env: Mapping[str, str]) -> tuple[FastMCP, Config, list[str]]:
 
     @_register("check_consistency", "Cross-file heading case, quotes, dashes.")
     def _t_check_consistency() -> dict:
-        return _check_consistency(config.project_root).model_dump()
+        return _check_consistency(config.project_root, config.ols_cookie_path).model_dump()
 
     @_register("find_unused_labels_and_refs", "Dangling refs, unused labels, orphan bib.")
     def _t_find_unused() -> dict:
-        return _find_unused(config.project_root).model_dump()
+        return _find_unused(config.project_root, config.ols_cookie_path).model_dump()
 
     @_register("compile", "Run latexmk on a LaTeX file; returns PDF path or parsed errors.")
-    def _t_compile(path: str) -> dict:
-        return _compile_file(config.project_root, path).model_dump()
+    def _t_compile(path: str, engine: LaTeXEngine = "pdflatex") -> dict:
+        return _compile_file(config.project_root, path, engine, config.ols_cookie_path).model_dump()
 
     @_register("explain_log", "Parse a LaTeX log into structured errors with suggestions.")
     def _t_explain_log(log_text: str) -> dict:
         return _explain_log(log_text).model_dump()
 
     # ZIP bridge — available in every mode
-    @_register("import_overleaf_zip", "Safely import a ZIP; existing differing files need overwrite=true.")
+    @_register("import_overleaf_zip", "Import a ZIP from the workspace; differing files need overwrite=true.")
     def _t_import_zip(zip_path: str, overwrite: bool = False) -> dict:
-        from pathlib import Path as _P
+        try:
+            source = workspace_file(config.project_root, zip_path, config.ols_cookie_path)
+        except (OSError, SyncError, ValueError) as err:
+            return fail(str(err)).model_dump()
         return _import_zip(
-            config.project_root, _P(zip_path), config.ols_cookie_path, overwrite=overwrite,
+            config.project_root, source, config.ols_cookie_path, overwrite=overwrite,
         ).model_dump()
 
-    @_register("export_overleaf_zip", "Zip the project root for upload back to Overleaf.")
+    @_register("export_overleaf_zip", "Write a project archive to a path inside the workspace.")
     def _t_export_zip(out_path: str) -> dict:
         from pathlib import Path as _P
         return _export_zip(config.project_root, _P(out_path), config.ols_cookie_path).model_dump()

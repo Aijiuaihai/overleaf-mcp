@@ -2,18 +2,27 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import html
 import json
+import math
 import pickle
 import re
 import ssl
+import time
+from contextlib import AsyncExitStack
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any
+from threading import Thread
+from typing import Any, Literal
 
 import requests
 import websockets
+from requests import exceptions as http_errors
+from websockets.asyncio.client import connect as websocket_connect
 
+from overleaf_mcp.tools.sync_files import MAX_ARCHIVE_BYTES, MAX_FILE_BYTES, SyncError, path_parts
 from overleaf_mcp.types import ToolResult, fail, ok
 
 _PROJECT_LIST_URL = "https://www.overleaf.com/user/projects"
@@ -21,9 +30,12 @@ _DOWNLOAD_URL = "https://www.overleaf.com/project/{}/download/zip"
 _UPLOAD_URL = "https://www.overleaf.com/project/{}/upload"
 _EDITOR_URL = "https://www.overleaf.com/project/{}"
 _FOLDER_URL = _EDITOR_URL + "/folder"
+_FILE_URL = _EDITOR_URL + "/file/{}"
+_UPDATES_URL = _EDITOR_URL + "/updates"
 _PROJECT_ID = re.compile(r"[0-9a-f]{24}")
 _CSRF_RE = re.compile(r'<meta name="ol-csrfToken" content="([^"]+)"')
 _USER_AGENT = "Mozilla/5.0 overleaf-mcp"
+_MAX_HISTORY_BYTES = 2 * 1024 * 1024
 
 class _CookieUnpickler(pickle.Unpickler):
     """Read the data-only legacy .olauth format without executing pickle globals."""
@@ -141,16 +153,70 @@ def olsync_login_instructions() -> ToolResult[dict[str, Any]]:
     )
 
 
-def download_project(session: requests.Session, project_id: str) -> ToolResult[bytes]:
+def _retry_after(response: requests.Response) -> float | None:
+    value = response.headers.get("Retry-After", "").strip()
+    if not value:
+        return None
     try:
-        response = session.get(
-            _DOWNLOAD_URL.format(project_id), timeout=120, allow_redirects=False
-        )
-    except requests.RequestException:
-        return fail("Overleaf ZIP download failed")
-    if response.status_code != 200 or not response.content:
-        return fail(f"Overleaf ZIP download returned HTTP {response.status_code}")
-    return ok(response.content)
+        if value.isascii() and value.isdecimal():
+            return float(int(value))
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        return max(0.0, (when - datetime.now(UTC)).total_seconds())
+    except (OverflowError, TypeError, ValueError):
+        return None
+
+
+def _http_error(operation: str, response: requests.Response) -> str:
+    message = f"{operation} returned HTTP {response.status_code}"
+    if response.status_code == 429:
+        delay = _retry_after(response)
+        if delay is not None:
+            return f"{message} (retry after {math.ceil(delay)}s)"
+        return f"{message} (rate limited, try again later)"
+    return message
+
+
+def download_project(session: requests.Session, project_id: str) -> ToolResult[bytes]:
+    retry_budget = 10.0
+    for attempt in range(3):
+        try:
+            with session.get(
+                _DOWNLOAD_URL.format(project_id), timeout=120, allow_redirects=False, stream=True,
+            ) as response:
+                if response.status_code == 200:
+                    size = response.headers.get("Content-Length", "")
+                    if size.isascii() and size.isdecimal() and (
+                        len(size) > 12 or int(size) > MAX_ARCHIVE_BYTES
+                    ):
+                        return fail("compressed project ZIP exceeds the download size limit")
+                    data = bytearray()
+                    for chunk in response.iter_content(chunk_size=64 * 1024):
+                        if len(chunk) > MAX_ARCHIVE_BYTES - len(data):
+                            return fail("compressed project ZIP exceeds the download size limit")
+                        data.extend(chunk)
+                    if not data:
+                        return fail("Overleaf returned an empty project ZIP")
+                    return ok(bytes(data))
+
+                error = _http_error("Overleaf ZIP download", response)
+                if response.status_code != 429 or attempt == 2:
+                    return fail(error)
+                delay = _retry_after(response)
+                delay = float(2 ** attempt) if delay is None else max(0.25, delay)
+        except http_errors.SSLError:
+            return fail("Overleaf ZIP download failed (TLS error)")
+        except (http_errors.ConnectionError, http_errors.Timeout, http_errors.ChunkedEncodingError) as err:
+            error = f"Overleaf ZIP download failed ({type(err).__name__})"
+            delay = float(2 ** attempt)
+        except requests.RequestException as err:
+            return fail(f"Overleaf ZIP download failed ({type(err).__name__})")
+        if attempt == 2 or delay > retry_budget:
+            return fail(error)
+        retry_budget -= delay
+        time.sleep(delay)
+    return fail("Overleaf ZIP download retry budget exhausted")
 
 
 def _fetch_fresh_csrf(session: requests.Session, project_id: str) -> ToolResult[str]:
@@ -177,86 +243,341 @@ def _websocket_tls_context(session: requests.Session, url: str) -> ssl.SSLContex
     return ssl.create_default_context(cafile=ca_path)
 
 
-def _fetch_project_tree(session: requests.Session, project_id: str) -> ToolResult[dict[str, Any]]:
-    """Read the tree from the editor's Socket.IO v0.9 joinProjectResponse."""
+class _SameOriginSocket(websocket_connect):
+    def process_redirect(self, exc):
+        return exc  # This connection carries the editor's session cookie.
 
-    transient_errors = (ConnectionError, requests.ConnectionError, websockets.ConnectionClosed)
 
-    async def query_once() -> ToolResult[dict[str, Any]]:
-        handshake_url = "https://www.overleaf.com/socket.io/1/"
+@dataclass(frozen=True)
+class Entity:
+    id: str
+    kind: Literal["doc", "file"]
+
+
+@dataclass(frozen=True)
+class Document:
+    content: bytes
+    version: int
+
+
+@dataclass(frozen=True)
+class ProjectEvent:
+    name: str
+    args: list
+
+
+_CHANGE_EVENTS = {
+    "reciveNewDoc", "reciveNewFile", "reciveNewFolder", "removeEntity",
+    "reciveEntityRename", "reciveEntityMove", "otUpdateApplied",
+    "docRemoved", "docChanged", "fileChanged", "entityUpdated", "projectRenamed",
+}
+
+
+class ProjectSocket:
+    """An editor connection with a background receiver for heartbeats and changes."""
+
+    def __init__(self, session: requests.Session, project_id: str):
+        if not valid_project_id(project_id):
+            raise SyncError("invalid Overleaf Project ID")
+        self.session = session
+        self.project_id = project_id
+        self.loop = asyncio.new_event_loop()
+        self.thread = Thread(target=self.loop.run_forever, daemon=True)
+        self.stack = AsyncExitStack()
+        self.acks: dict[int, asyncio.Future] = {}
+        self.events: list[ProjectEvent] = []
+        self.failure: str | None = None
+        self.token = 0
+        self.receiver: asyncio.Task | None = None
+
+    def _call(self, coroutine):
+        return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result()
+
+    def __enter__(self):
+        self.thread.start()
         try:
-            response = session.get(
-                handshake_url, params={"projectId": project_id}, timeout=15, allow_redirects=False
-            )
-        except requests.exceptions.SSLError:
-            return fail("could not verify the Overleaf Socket.IO handshake TLS certificate")
-        except requests.ConnectionError:
+            self.project = self._call(self._open())
+            return self
+        except BaseException:
+            self.__exit__()
             raise
-        except requests.RequestException:
-            return fail("Overleaf Socket.IO handshake failed")
+
+    def __exit__(self, *_exc):
+        try:
+            self._call(self._close())
+        finally:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.thread.join()
+            self.loop.close()
+
+    async def _close(self):
+        if self.receiver is not None:
+            self.receiver.cancel()
+            await asyncio.gather(self.receiver, return_exceptions=True)
+        await self.stack.aclose()
+
+    async def _open(self) -> dict:
+        transient = (ConnectionError, requests.ConnectionError, websockets.ConnectionClosed)
+        for attempt in range(2):
+            try:
+                self.socket = await self.stack.enter_async_context(self._handshake())
+                async with asyncio.timeout(15):
+                    while True:
+                        packet = await self.socket.recv()
+                        event = await self._event(packet)
+                        if event is None or event.name != "joinProjectResponse":
+                            continue
+                        envelope = event.args[0] if event.args else None
+                        project = envelope.get("project") if isinstance(envelope, dict) else None
+                        if not isinstance(project, dict) or project.get("_id", self.project_id) != self.project_id:
+                            raise SyncError("unexpected project in Overleaf tree response")
+                        self.receiver = asyncio.create_task(self._listen())
+                        return project
+            except (ssl.SSLCertVerificationError, http_errors.SSLError) as err:
+                raise SyncError("Overleaf project-tree connection failed (TLS error)") from err
+            except transient as err:
+                await self.stack.aclose()
+                if attempt:
+                    raise SyncError("Overleaf project-tree connection dropped again after a read-only retry") from err
+                await asyncio.sleep(1)
+            except TimeoutError as err:
+                raise SyncError("timed out waiting for Overleaf project tree") from err
+            except (OSError, ValueError, requests.RequestException, websockets.WebSocketException) as err:
+                raise SyncError("could not read Overleaf project tree over WebSocket") from err
+
+    def _handshake(self):
+        handshake_url = "https://www.overleaf.com/socket.io/1/"
+        response = self.session.get(
+            handshake_url, params={"projectId": self.project_id}, timeout=15, allow_redirects=False,
+        )
         handshake = response.text.strip().split(":")
         if (
-            response.status_code != 200
-            or len(handshake) != 4
+            response.status_code != 200 or len(handshake) != 4
             or not re.fullmatch(r"[A-Za-z0-9_-]+", handshake[0])
             or "websocket" not in handshake[3].split(",")
         ):
-            return fail(f"unexpected Overleaf Socket.IO handshake (HTTP {response.status_code})")
+            raise SyncError(f"unexpected Overleaf Socket.IO handshake (HTTP {response.status_code})")
         socket_path = handshake_url + "websocket/" + handshake[0]
-        request = session.prepare_request(requests.Request("GET", socket_path))
-        try:
-            async with websockets.connect(
-                socket_path.replace("https:", "wss:", 1),
-                additional_headers={"Cookie": request.headers.get("Cookie", "")},
-                origin="https://www.overleaf.com",
-                user_agent_header=_USER_AGENT,
-                ssl=_websocket_tls_context(session, socket_path),
-                open_timeout=15,
-            ) as socket:
-                async with asyncio.timeout(15):
-                    while True:
-                        message = await socket.recv()
-                        if message == "2::":
-                            await socket.send("2::")
-                        if not isinstance(message, str) or not message.startswith("5:::"):
-                            continue
-                        event = json.loads(message[4:])
-                        if not isinstance(event, dict) or event.get("name") != "joinProjectResponse":
-                            continue
-                        args = event.get("args")
-                        project = (
-                            args[0].get("project")
-                            if isinstance(args, list) and args and isinstance(args[0], dict)
-                            else None
-                        )
-                        if not isinstance(project, dict) or project.get("_id", project_id) != project_id:
-                            return fail("unexpected project in Overleaf tree response")
-                        return ok(project)
-        except TimeoutError:
-            return fail("timed out waiting for Overleaf project tree")
-        except ssl.SSLCertVerificationError:
-            return fail("could not verify the Overleaf WebSocket TLS certificate")
-        except transient_errors:
-            raise
-        except (OSError, ValueError, websockets.WebSocketException):
-            return fail("could not read Overleaf project tree over WebSocket")
+        request = self.session.prepare_request(requests.Request("GET", socket_path))
+        return _SameOriginSocket(
+            socket_path.replace("https:", "wss:", 1),
+            additional_headers={"Cookie": request.headers.get("Cookie", "")},
+            origin="https://www.overleaf.com", user_agent_header=_USER_AGENT,
+            ssl=_websocket_tls_context(self.session, socket_path), open_timeout=15,
+            close_timeout=2, max_size=2 * MAX_FILE_BYTES,
+        )
 
-    async def run() -> ToolResult[dict[str, Any]]:
-        try:
-            return await query_once()
-        except transient_errors:
-            await asyncio.sleep(1)
-        try:
-            return await query_once()
-        except transient_errors:
-            return fail("Overleaf project-tree connection dropped again after a read-only retry")
+    async def _event(self, packet: str | bytes) -> ProjectEvent | None:
+        if not isinstance(packet, str):
+            return None
+        kind = packet.partition(":")[0]
+        if kind == "2":
+            await self.socket.send("2::")
+        elif kind == "0":
+            raise SyncError("Overleaf disconnected before sending the project tree or document")
+        elif kind == "7":
+            raise SyncError("Overleaf rejected the project-tree request or the document request")
+        if not packet.startswith("5:::"):
+            return None
+        event = json.loads(packet[4:])
+        if not isinstance(event, dict) or not isinstance(event.get("name"), str):
+            raise SyncError("invalid Overleaf Socket.IO event")
+        args = event.get("args", [])
+        if not isinstance(args, list):
+            raise SyncError("invalid Overleaf Socket.IO event arguments")
+        if event["name"] == "connectionRejected":
+            raise SyncError("Overleaf rejected the project-tree request")
+        return ProjectEvent(event["name"], args)
 
+    async def _listen(self) -> None:
+        try:
+            while True:
+                packet = await self.socket.recv()
+                if isinstance(packet, str) and packet.startswith("6:::"):
+                    number, sep, payload = packet[4:].partition("+")
+                    if sep and number.isascii() and number.isdecimal() and len(number) <= 10:
+                        wait = self.acks.get(int(number))
+                        if wait is not None and not wait.done():
+                            wait.set_result(json.loads(payload))
+                    continue
+                event = await self._event(packet)
+                if event is not None and event.name in _CHANGE_EVENTS:
+                    if len(self.events) >= 512:
+                        raise SyncError("too many Overleaf project changes to verify")
+                    self.events.append(event)
+        except (OSError, ValueError, SyncError, websockets.WebSocketException):
+            self.failure = "Overleaf project WebSocket lost its change stream"
+            for wait in self.acks.values():
+                if not wait.done():
+                    wait.set_exception(SyncError(self.failure))
+
+    async def _rpc(self, name: str, *args) -> list:
+        if self.failure:
+            raise SyncError(self.failure)
+        self.token += 1
+        token = self.token
+        future = self.loop.create_future()
+        self.acks[token] = future
+        try:
+            event = json.dumps({"name": name, "args": args}, separators=(",", ":"))
+            async with asyncio.timeout(12):
+                await self.socket.send(f"5:{token}+::{event}")
+                response = await future
+        finally:
+            del self.acks[token]
+        if not isinstance(response, list) or (response and response[0] is not None):
+            raise SyncError(f"Overleaf {name} did not acknowledge the document")
+        return response
+
+    async def _read_doc(self, doc_id: str) -> Document:
+        if not valid_project_id(doc_id):
+            raise SyncError("invalid Overleaf document ID")
+        response = await self._rpc("joinDoc", doc_id, -1, {})
+        try:
+            if (
+                len(response) < 3 or not isinstance(response[1], list)
+                or not all(isinstance(line, str) and "\n" not in line for line in response[1])
+                or type(response[2]) is not int or response[2] < 0
+            ):
+                raise SyncError("unexpected Overleaf joinDoc acknowledgement")
+            # The legacy protocol packs UTF-8 bytes in Latin-1 code points.
+            content = "\n".join(response[1]).encode("latin-1")
+            content.decode("utf-8")
+            if len(content) > MAX_FILE_BYTES:
+                raise SyncError("Overleaf document exceeds the single-file size limit")
+            return Document(content, response[2])
+        finally:
+            await self._rpc("leaveDoc", doc_id)
+
+    def read_doc(self, doc_id: str) -> ToolResult[Document]:
+        try:
+            return ok(self._call(self._read_doc(doc_id)))
+        except (OSError, ValueError, SyncError, websockets.WebSocketException):
+            return fail("Overleaf single-document read failed")
+
+    async def _drain(self) -> list[ProjectEvent]:
+        if self.failure:
+            raise SyncError(self.failure)
+        events, self.events = self.events, []
+        return events
+
+    def changes(self) -> list[ProjectEvent]:
+        return self._call(self._drain())
+
+
+def _fetch_project_tree(session: requests.Session, project_id: str) -> ToolResult[dict[str, Any]]:
     try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(run())
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-        return executor.submit(lambda: asyncio.run(run())).result()
+        with ProjectSocket(session, project_id) as socket:
+            return ok(socket.project)
+    except SyncError as err:
+        return fail(str(err))
+
+
+def download_file(session: requests.Session, project_id: str, file_id: str) -> ToolResult[bytes]:
+    if not valid_project_id(project_id) or not valid_project_id(file_id):
+        return fail("invalid Overleaf file reference")
+    try:
+        with session.get(_FILE_URL.format(project_id, file_id), allow_redirects=False,
+                         stream=True, timeout=30) as response:
+            if response.status_code != 200:
+                return fail(_http_error("Overleaf single-file read", response))
+            if "text/html" in response.headers.get("Content-Type", "").lower():
+                return fail("Overleaf single-file read returned an HTML page")
+            content = bytearray()
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                if len(chunk) > MAX_FILE_BYTES - len(content):
+                    return fail("Overleaf single-file read exceeds the size limit")
+                content.extend(chunk)
+            return ok(bytes(content))
+    except requests.RequestException:
+        return fail("Overleaf single-file read failed")
+
+
+@dataclass(frozen=True)
+class HistoryUpdate:
+    start: int
+    end: int
+    origin: str | None
+    paths: frozenset[str]
+    operations: tuple[tuple[int, str, str, str | None], ...]
+
+
+@dataclass(frozen=True)
+class History:
+    updates: tuple[HistoryUpdate, ...]
+
+    @property
+    def head(self) -> int:
+        return self.updates[-1].end
+
+    def covers(self, version: int) -> bool:
+        return self.updates[0].start <= version <= self.head
+
+
+def _history_path(path: Any) -> str:
+    if not isinstance(path, str):
+        raise SyncError("invalid path in Overleaf History")
+    path = path.removeprefix("/")
+    path_parts(path)
+    return path
+
+
+def _parse_history(payload: Any) -> History:
+    items = payload.get("updates") if isinstance(payload, dict) else None
+    if not isinstance(items, list) or not items:
+        raise SyncError("Overleaf History is empty or malformed")
+    updates = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise SyncError("malformed Overleaf History entry")
+        start, end = item.get("fromV"), item.get("toV")
+        paths, ops = item.get("pathnames"), item.get("project_ops")
+        meta = item.get("meta", {})
+        if (
+            type(start) is not int or type(end) is not int or not 0 <= start < end
+            or not isinstance(paths, list) or not isinstance(ops, list) or not isinstance(meta, dict)
+        ):
+            raise SyncError("malformed Overleaf History entry")
+        origin = meta.get("origin")
+        kind = origin.get("kind") if isinstance(origin, dict) else None
+        parsed_ops = []
+        for op in ops:
+            if not isinstance(op, dict) or type(op.get("atV")) is not int or not start <= op["atV"] < end:
+                raise SyncError("malformed Overleaf History project operation")
+            keys = op.keys() - {"atV"}
+            if len(keys) != 1 or not keys.issubset({"add", "remove", "rename"}):
+                raise SyncError("unknown Overleaf History project operation")
+            action = next(iter(keys))
+            value = op[action]
+            if not isinstance(value, dict):
+                raise SyncError("malformed Overleaf History project operation")
+            new_path = _history_path(value.get("newPathname")) if action == "rename" else None
+            parsed_ops.append((op["atV"], action, _history_path(value.get("pathname")), new_path))
+        updates.append(HistoryUpdate(start, end, kind, frozenset(map(_history_path, paths)), tuple(parsed_ops)))
+    updates.sort(key=lambda update: update.start)
+    if any(left.end != right.start for left, right in zip(updates, updates[1:])):
+        raise SyncError("Overleaf History versions are discontinuous")
+    return History(tuple(updates))
+
+
+def fetch_history(session: requests.Session, project_id: str) -> ToolResult[History]:
+    if not valid_project_id(project_id):
+        return fail("invalid Overleaf Project ID")
+    try:
+        with session.get(_UPDATES_URL.format(project_id), params={"min_count": 25},
+                         timeout=12, stream=True, allow_redirects=False) as response:
+            if response.status_code != 200:
+                return fail(_http_error("Overleaf History", response))
+            body = bytearray()
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                if len(chunk) > _MAX_HISTORY_BYTES - len(body):
+                    return fail("Overleaf History response exceeds the size limit")
+                body.extend(chunk)
+            return ok(_parse_history(json.loads(body)))
+    except SyncError as err:
+        return fail(str(err))
+    except (ValueError, requests.RequestException):
+        return fail("Overleaf History request failed")
 
 
 def _write_headers(project_id: str, csrf: str) -> dict[str, str]:
@@ -282,7 +603,7 @@ def _create_folder(
     except requests.RequestException:
         return fail("Overleaf folder creation request failed")
     if response.status_code not in (200, 201):
-        return fail(f"Overleaf folder creation returned HTTP {response.status_code}")
+        return fail(_http_error("Overleaf folder creation", response))
     try:
         folder = response.json()
     except ValueError:
@@ -304,7 +625,7 @@ def _upload_single_file(
     folder_id: str,
     remote_name: str,
     content: bytes,
-) -> tuple[bool, str]:
+) -> ToolResult[Entity | None]:
     try:
         response = session.post(
             _UPLOAD_URL.format(project_id),
@@ -316,16 +637,19 @@ def _upload_single_file(
             allow_redirects=False,
         )
     except requests.RequestException:
-        return False, "Overleaf upload request failed"
+        return fail("Overleaf upload request failed")
     if response.status_code != 200:
-        return False, f"Overleaf upload returned HTTP {response.status_code}"
+        return fail(_http_error("Overleaf upload", response))
     try:
         payload = response.json()
     except ValueError:
-        return False, "Overleaf upload returned invalid JSON"
+        return fail("Overleaf upload returned invalid JSON")
     if not isinstance(payload, dict) or payload.get("success") is not True:
-        return False, "Overleaf did not confirm the upload"
-    return True, ""
+        return fail("Overleaf did not confirm the upload")
+    entity_id, kind = payload.get("entity_id"), payload.get("entity_type")
+    if not isinstance(entity_id, str) or not valid_project_id(entity_id) or kind not in ("doc", "file"):
+        return ok(None)  # Acknowledged write, with insufficient metadata for single-file verification.
+    return ok(Entity(entity_id, kind))
 
 
 def open_session(auth: dict[str, Any]) -> requests.Session:

@@ -3,6 +3,7 @@ import json
 import os
 import pickle
 import zipfile
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -24,12 +25,27 @@ class FakeProject:
         self.before_download = lambda: None
         self.after_upload = lambda path: (True, "")
         self.fail_folder = False
+        self.fast = False
+        self.handshakes = 0
+        self.versions = {}
+        self.events = []
+        self.kinds = {}
+        self.reads = []
+        self.before_read = lambda *_: None
+        self.before_history = lambda: None
+        self.history_updates = [olsync.HistoryUpdate(0, 1, None, frozenset(), ())]
 
         monkeypatch.setattr(olsync, "download_project", self.download)
         monkeypatch.setattr(olsync, "_fetch_project_tree", self.tree)
+        monkeypatch.setattr(olsync, "ProjectSocket", self.unavailable_socket)
         monkeypatch.setattr(olsync, "_fetch_fresh_csrf", lambda *_: olsync.ok("token"))
         monkeypatch.setattr(olsync, "_create_folder", self.create)
         monkeypatch.setattr(olsync, "_upload_single_file", self.upload)
+
+    @contextmanager
+    def unavailable_socket(self, *_):
+        raise project_sync.SyncError("live socket unavailable in ZIP fixtures")
+        yield
 
     def download(self, _session, project_id):
         assert project_id == PROJECT_ID
@@ -46,10 +62,16 @@ class FakeProject:
         nodes = {}
         for path, folder_id in sorted(self.folders.items()):
             parent, _, name = path.rpartition("/")
-            node = {"name": name, "_id": folder_id, "folders": []}
+            node = {"name": name, "_id": folder_id, "folders": [], "docs": [], "fileRefs": []}
             nodes[path] = node
             if path:
                 nodes[parent]["folders"].append(node)
+        if self.fast:
+            for file in self.files:
+                parent, _, name = file.rpartition("/")
+                entity = self.entity(file)
+                key = "docs" if entity.kind == "doc" else "fileRefs"
+                nodes[parent][key].append({"_id": entity.id, "name": name})
         return olsync.ok({"rootFolder": [nodes[""]]})
 
     def create(self, _session, project_id, csrf, parent_id, name):
@@ -62,6 +84,8 @@ class FakeProject:
             return olsync.fail("folder request failed")
         folder_id = f"{len(self.folders) + 2:024x}"
         self.folders[path] = folder_id
+        if self.fast:
+            self.events.append(olsync.ProjectEvent("reciveNewFolder", [parent_id, {"_id": folder_id, "name": name}]))
         return olsync.ok(folder_id)
 
     def upload(self, _session, project_id, csrf, folder_id, name, content):
@@ -70,8 +94,78 @@ class FakeProject:
         folder = next(path for path, value in self.folders.items() if value == folder_id)
         path = f"{folder}/{name}" if folder else name
         self.writes.append(("upload", path))
+        existing = path in self.files
+        old = self.entity(path) if existing else None
         self.files[path] = content
-        return self.after_upload(path)
+        if self.fast:
+            new = self.entity(path)
+            head = self.history_updates[-1].end
+            if not existing:
+                self.history_updates.append(olsync.HistoryUpdate(
+                    head, head + 1, "upload", frozenset(), ((head, "add", path, None),),
+                ))
+                event = "reciveNewDoc" if new.kind == "doc" else "reciveNewFile"
+                self.events.append(olsync.ProjectEvent(event, [folder_id, {"_id": new.id, "name": name}]))
+            elif old == new and new.kind == "doc":
+                version = self.versions.get(path, 0)
+                self.versions[path] = version + 1
+                self.history_updates.append(olsync.HistoryUpdate(head, head + 1, "upload", frozenset({path}), ()))
+                self.events.append(olsync.ProjectEvent("otUpdateApplied", [{"doc": new.id, "v": version}]))
+            else:
+                self.history_updates.append(olsync.HistoryUpdate(
+                    head, head + 2, "upload", frozenset(),
+                    ((head, "remove", path, None), (head + 1, "add", path, None)),
+                ))
+                self.events.append(olsync.ProjectEvent("removeEntity", [old.id]))
+                self.events.append(olsync.ProjectEvent("reciveNewFile", [folder_id, {"_id": new.id, "name": name}]))
+        success, error = self.after_upload(path)
+        if not success:
+            return olsync.fail(error)
+        return olsync.ok(self.entity(path) if self.fast else None)
+
+    def entity(self, path):
+        kind = self.kinds.get(path, "doc")
+        # File reference IDs reflect the object revision, unlike editable docs.
+        identity = path.encode() + (self.files[path] if kind == "file" else b"")
+        return olsync.Entity(sha256(identity)[:24], kind)
+
+    def enable_fast(self, monkeypatch):
+        self.fast = True
+        monkeypatch.setattr(olsync, "ProjectSocket", self.socket)
+        monkeypatch.setattr(olsync, "fetch_history", self.history)
+        monkeypatch.setattr(olsync, "download_file", self.read_file)
+
+    @contextmanager
+    def socket(self, session, project_id):
+        self.handshakes += 1
+        self.events.clear()
+        yield SimpleNamespace(project=self.tree(session, project_id).data,
+                              read_doc=self.read_doc, changes=self.drain_events)
+
+    def drain_events(self):
+        events, self.events = self.events, []
+        return events
+
+    def history(self, _session, project_id):
+        assert project_id == PROJECT_ID
+        failure = self.before_history()
+        return olsync.fail(failure) if failure else olsync.ok(olsync.History(tuple(self.history_updates)))
+
+    def read_doc(self, doc_id):
+        return self.read("doc", doc_id)
+
+    def read_file(self, _session, project_id, file_id):
+        assert project_id == PROJECT_ID
+        return self.read("file", file_id)
+
+    def read(self, kind, entity_id):
+        path = next(path for path in self.files if self.entity(path) == olsync.Entity(entity_id, kind))
+        self.reads.append((kind, path))
+        failure = self.before_read(kind, path)
+        if failure:
+            return olsync.fail(failure)
+        content = self.files[path]
+        return olsync.ok(olsync.Document(content, self.versions.get(path, 0)) if kind == "doc" else content)
 
 
 @pytest.fixture
@@ -413,7 +507,9 @@ def test_pull_reads_one_zip_for_multiple_files_and_detects_later_remote_change(p
 
     project.remote.before_download = concurrent_change
     result = project.run("pull", expected_plan_id=plan_id)
-    assert not result.ok
+    assert result.ok
+    assert result.data["post_pull_verification"] == "remote_changed"
+    assert result.data["consistent"] is False
     assert project.remote.downloads == initial + 3
     assert result.data["concurrent_remote_changes"][0]["path"] == "a.tex"
     assert {entry["path"] for entry in result.data["completed"]} == {"a.tex", "b.tex", "c.tex"}
@@ -567,14 +663,15 @@ def test_resolve_cannot_propagate_a_deletion(project):
     assert not result.ok and not project.remote.writes
 
 
-def test_push_reuses_readback_for_the_next_existing_parent(project):
+def test_push_zip_fallback_checks_each_write_if_socket_is_unavailable(project):
     for index in range(10):
         project.write(f"file-{index}.tex", f"file {index}\n".encode())
     plan_id = project.request("push").data["plan_id"]
     before = project.remote.downloads
     result = project.request("push", dry_run=False, expected_plan_id=plan_id)
     assert result.ok and len(result.data["completed"]) == 10
-    assert project.remote.downloads - before == 12
+    assert project.remote.downloads - before == 21
+    assert result.data["verification_mode"] == "zip_fallback"
 
 
 def test_push_verifies_sent_file_even_if_the_next_folder_check_fails(project, monkeypatch):
@@ -618,3 +715,207 @@ except SyncError as error:
             [sys.executable, "-c", program, str(project.root), PROJECT_ID],
             check=True, timeout=10,
         )
+
+
+def test_verify_and_pull_detect_empty_cloud_folder_against_unlisted_local_file(project):
+    project.remote.folders["figures"] = "3" * 24
+    project.write(".overleafinclude", b"")
+    project.write("figures", b"local file")
+    verify = project.run("verify")
+    assert verify.ok and not verify.data["consistent"]
+    assert verify.data["conflicts"][0]["state"] == "path_conflict"
+    result = project.run("pull")
+    assert not result.ok and result.data["conflicts"][0]["path"] == "figures"
+    assert (project.root / "figures").read_bytes() == b"local file"
+
+
+def test_verify_cannot_claim_consistency_without_directory_information(project, monkeypatch):
+    monkeypatch.setattr(olsync, "_fetch_project_tree", lambda *_: olsync.fail("tree unavailable"))
+    result = project.run("verify")
+    assert not result.ok and result.error == "tree unavailable"
+    assert result.data["consistent"] is None
+    assert not project.run("pull").ok
+
+
+def test_pull_reports_applied_files_when_post_pull_check_is_unavailable(project, monkeypatch):
+    project.remote.files["main.tex"] = b"remote"
+    approval = project.request("pull").data["plan_id"]
+    before = project.remote.downloads
+    download = project.remote.download
+
+    def flaky(session, project_id):
+        if project.remote.downloads == before + 2:
+            return olsync.fail("post-pull ZIP unavailable")
+        return download(session, project_id)
+
+    monkeypatch.setattr(olsync, "download_project", flaky)
+    result = project.request("pull", dry_run=False, expected_plan_id=approval)
+    assert result.ok and result.data["post_pull_verification"] == "unavailable"
+    assert result.data["consistent"] is None
+    assert result.data["verification_error"] == "post-pull ZIP unavailable"
+    assert project.base()["main.tex"] == sha256(b"remote")
+
+
+def test_fast_push_uses_receipt_types_one_socket_and_only_planning_zip(project, monkeypatch):
+    remote = project.remote
+    remote.enable_fast(monkeypatch)
+    remote.files["existing.tex"] = b"base"
+    assert project.run("pull").ok
+    project.write("existing.tex", b"revised")
+    project.write("emoji.tex", "😀".encode())
+    remote.kinds["emoji.tex"] = "file"
+    project.write("nested/new.tex", b"draft")
+    preview = project.run("push")
+    before = remote.downloads
+    result = project.request("push", dry_run=False, expected_plan_id=preview.data["plan_id"])
+    assert result.ok, result
+    assert result.data["consistent"] and result.data["verification_mode"] == "single_file"
+    assert {row["verification_mode"] for row in result.data["completed"]} == {"single_file"}
+    assert remote.downloads - before == 1 and remote.handshakes == 1
+    assert remote.reads == [
+        ("file", "emoji.tex"), ("doc", "existing.tex"), ("doc", "existing.tex"), ("doc", "nested/new.tex"),
+    ]
+    state = json.loads((project.root / STATE_DIR / "state.json").read_text())
+    assert state["remote_to_v"] == remote.history_updates[-1].end
+
+
+def test_same_target_drift_detected_even_with_unchanged_history_version(project, monkeypatch):
+    remote = project.remote
+    remote.enable_fast(monkeypatch)
+    remote.files["target.tex"] = b"base"
+    assert project.run("pull").ok
+    project.write("target.tex", b"local")
+    preview = project.run("push")
+
+    def edit_before_read(_kind, name):
+        remote.files[name] = b"remote changes not yet reflected in History"
+
+    remote.before_read = edit_before_read
+    before = remote.downloads
+    result = project.request("push", dry_run=False, expected_plan_id=preview.data["plan_id"])
+    assert not result.ok and result.data["verification_mode"] == "zip_fallback"
+    assert result.data["concurrent_remote_changes"][0]["path"] == "target.tex"
+    assert remote.downloads - before == 2 and not remote.writes
+
+
+def test_unexpected_history_after_upload_uses_zip_and_checkpoints_sent_file(project, monkeypatch):
+    remote = project.remote
+    remote.enable_fast(monkeypatch)
+    remote.files["b.tex"] = b"base"
+    assert project.run("pull").ok
+    project.write("a.tex", b"new")
+    project.write("b.tex", b"later")
+    preview = project.run("push")
+
+    def collaborator(_path):
+        remote.files["b.tex"] = b"remote edit"
+        head = remote.history_updates[-1].end
+        remote.history_updates.append(olsync.HistoryUpdate(head, head + 1, "editor", frozenset({"b.tex"}), ()))
+        return True, ""
+
+    remote.after_upload = collaborator
+    before = remote.downloads
+    result = project.request("push", dry_run=False, expected_plan_id=preview.data["plan_id"])
+    assert not result.ok and result.data["verification_mode"] == "zip_fallback"
+    assert result.data["concurrent_remote_changes"][0]["path"] == "b.tex"
+    assert remote.downloads - before == 2 and remote.writes == [("upload", "a.tex")]
+    assert project.base()["a.tex"] == sha256(b"new")
+
+
+def test_single_read_falls_back_to_one_zip_and_resumes_fast_push(project, monkeypatch):
+    remote = project.remote
+    remote.enable_fast(monkeypatch)
+    remote.kinds["alpha.tex"] = "file"
+    project.write("alpha.tex", "😀".encode())
+    project.write("beta.tex", b"draft")
+    remote.before_read = lambda kind, _: "HTTP 302" if kind == "file" else None
+    preview = project.run("push")
+    before = remote.downloads
+    result = project.request("push", dry_run=False, expected_plan_id=preview.data["plan_id"])
+    assert result.ok, result
+    assert result.data["verification_mode"] == "zip_fallback"
+    assert [step["verification_mode"] for step in result.data["completed"]] == ["zip_fallback", "single_file"]
+    assert remote.downloads - before == 2 and remote.handshakes == 1
+
+
+def test_crlf_server_normalization_has_specific_error_and_no_base_commit(project, monkeypatch):
+    remote = project.remote
+    remote.enable_fast(monkeypatch)
+    project.write("alpha.tex", b"a\r\nb\r\n")
+    project.write("beta.tex", b"preserve")
+    preview = project.run("push")
+
+    def normalize(path):
+        remote.files[path] = remote.files[path].replace(b"\r\n", b"\n")
+        return True, ""
+
+    remote.after_upload = normalize
+    before = remote.downloads
+    result = project.request("push", dry_run=False, expected_plan_id=preview.data["plan_id"])
+    assert not result.ok and "normalized CRLF to LF" in result.error
+    assert result.data["verification_failed"]["reason"] == "crlf_normalized"
+    assert (project.root / "alpha.tex").read_bytes() == b"a\r\nb\r\n"
+    assert project.base() == {} and remote.writes == [("upload", "alpha.tex")]
+    assert remote.downloads - before == 2
+
+
+def test_truncated_history_window_uses_fresh_planning_zip_and_saves_new_cursor(project, monkeypatch):
+    remote = project.remote
+    remote.enable_fast(monkeypatch)
+    assert project.run("pull").ok
+    state = project.root / STATE_DIR / "state.json"
+    previous = json.loads(state.read_text())
+    previous["remote_to_v"] = 1
+    state.write_text(json.dumps(previous))
+    remote.history_updates = [olsync.HistoryUpdate(50, 51, None, frozenset(), ())]
+    project.write("new.tex", b"test")
+    preview = project.run("push")
+    before = remote.downloads
+    result = project.request("push", dry_run=False, expected_plan_id=preview.data["plan_id"])
+    assert result.ok and result.data["verification_mode"] == "zip_fallback"
+    assert result.data["completed"][0]["verification_mode"] == "single_file"
+    assert "outside the returned window" in result.data["verification_fallback"]
+    assert remote.downloads - before == 1
+    assert json.loads(state.read_text())["remote_to_v"] == 52
+
+
+def test_websocket_event_blocks_unrelated_edit_before_upload_while_history_lags(project, monkeypatch):
+    remote = project.remote
+    remote.enable_fast(monkeypatch)
+    remote.files["notes.tex"] = b"initial"
+    assert project.run("pull").ok
+    project.write("new.tex", b"local")
+    preview = project.run("push")
+    before = remote.downloads
+
+    calls = 0
+
+    def before_guard():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            remote.files["notes.tex"] = b"live update"
+            remote.events.append(olsync.ProjectEvent("otUpdateApplied", [
+                {"doc": remote.entity("notes.tex").id, "v": 0},
+            ]))
+
+    remote.before_history = before_guard
+    result = project.request("push", dry_run=False, expected_plan_id=preview.data["plan_id"])
+    assert not result.ok and not remote.writes
+    assert result.data["concurrent_remote_changes"][0]["path"] == "notes.tex"
+    assert result.data["verification_mode"] == "zip_fallback"
+    assert remote.downloads - before == 2
+
+
+def test_grouped_history_accounts_for_observed_prefix_but_rejects_unexplained_paths():
+    known = olsync.History((olsync.HistoryUpdate(2, 4, "upload", frozenset({"other.tex"}), ()),))
+    entity = olsync.Entity("1" * 24, "doc")
+
+    def history(paths, head=5):
+        return olsync.History((olsync.HistoryUpdate(2, head, "upload", frozenset(paths), ()),))
+
+    expected = {"other.tex", "target.tex"}
+    validate = project_sync._expected_history
+    assert validate(history(expected), known, "target.tex", entity, entity)
+    assert not validate(history(expected | {"outside.tex"}), known, "target.tex", entity, entity)
+    assert not validate(history(expected, head=6), known, "target.tex", entity, entity)

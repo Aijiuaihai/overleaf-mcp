@@ -31,3 +31,21 @@ def test_parses_warnings(tmp_path: Path, has_chktex: bool) -> None:
     assert isinstance(w["line"], int)
     assert isinstance(w["column"], int)
     assert isinstance(w["message"], str)
+
+
+def test_lint_timeout_is_structured(tmp_path, monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+
+    from overleaf_mcp.tools import lint
+
+    (tmp_path / "main.tex").write_text("contents")
+    monkeypatch.setattr(lint, "detect_capabilities", lambda: {"chktex": SimpleNamespace(available=True)})
+
+    def timeout(command, **kwargs):
+        assert kwargs["input"] == b"contents"
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(lint.subprocess, "run", timeout)
+    result = lint_file(tmp_path, "main.tex")
+    assert not result.ok and "timed out" in result.error

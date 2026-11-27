@@ -32,15 +32,15 @@ class MathBlock:
 
 Token = Union[Command, Environment, MathBlock]
 
-_COMMENT_RE = re.compile(r"(?<!\\)%[^\n]*")
+_COMMENT_RE = re.compile(r"(?P<prefix>(?:^|[^\\\n])(?:\\\\)*)%[^\n]*", re.MULTILINE)
 _ENV_RE = re.compile(r"\\(begin|end)\{([a-zA-Z*]+)\}")
 _CMD_RE = re.compile(r"\\([a-zA-Z]+)(?:\{([^{}]*)\})?")
 _DISPLAY_RE = re.compile(r"\\\[([\s\S]*?)\\\]")
 _INLINE_RE = re.compile(r"(?<!\$)\$(?!\$)([^$\n]+)\$")
 
 
-def _strip_comments(src: str) -> str:
-    return _COMMENT_RE.sub("", src)
+def strip_comments(src: str) -> str:
+    return _COMMENT_RE.sub(r"\g<prefix>", src)
 
 
 def _line_of(src: str, index: int) -> tuple[int, int]:
@@ -51,7 +51,7 @@ def _line_of(src: str, index: int) -> tuple[int, int]:
 
 
 def tokenize(raw: str) -> list[Token]:
-    src = _strip_comments(raw)
+    src = strip_comments(raw)
     tokens: list[Token] = []
 
     stack: list[tuple[str, int, int]] = []

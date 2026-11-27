@@ -105,3 +105,19 @@ async def test_sync_mcp_routes_dry_run_and_bound_project(tmp_path, monkeypatch):
         ("resolve", True, None, None, ["chapter.tex"],
          server_module.ConflictResolution("local", "1" * 64, "2" * 64)),
     ]
+
+
+async def test_mcp_cannot_import_an_archive_outside_the_worktree(tmp_path):
+    import json
+    import zipfile
+
+    root = tmp_path / "paper"
+    root.mkdir()
+    external = tmp_path / "external.zip"
+    with zipfile.ZipFile(external, "w") as archive:
+        archive.writestr("test.tex", "fixture")
+    server, _, _ = build_server({"OVERLEAF_PROJECT_ROOT": str(root)})
+    result = await server.call_tool("import_overleaf_zip", {"zip_path": str(external)})
+    payload = result[1] if isinstance(result, tuple) else json.loads(result[0].text)
+    assert not payload["ok"] and "path outside project root" in payload["error"]
+    assert not list(root.iterdir())

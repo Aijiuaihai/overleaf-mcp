@@ -3,16 +3,19 @@ import re
 from pathlib import Path
 
 from overleaf_mcp.checks.findings import Finding
-from overleaf_mcp.tools.files import list_tex_files
+from overleaf_mcp.parse.tokens import strip_comments
+from overleaf_mcp.tools.files import list_tex_files, read_tex_file
 from overleaf_mcp.types import ToolResult, ok
 
-_LABEL_RE = re.compile(r"\\label\{([^}]+)\}")
-_REF_RE = re.compile(r"\\(?:ref|eqref|pageref|cref|Cref|autoref)\{([^}]+)\}")
-_CITE_RE = re.compile(r"\\(?:cite|citep|citet|parencite|textcite)\{([^}]+)\}")
+_COMMAND_RE = re.compile(
+    r"\\(?:(?P<label>label)|(?P<ref>ref|eqref|pageref|cref|Cref|autoref)"
+    r"|(?P<cite>cite|citep|citet|parencite|textcite|autocite|footcite|nocite))"
+    r"\*?\s*(?:\[[^\]]*\]\s*){0,2}\{(?P<keys>[^{}]+)\}"
+)
 
 
-def find_unused_labels_and_refs(project_root: Path) -> ToolResult[list[dict]]:
-    list_r = list_tex_files(project_root)
+def find_unused_labels_and_refs(project_root: Path, cookie_path: str | None = None) -> ToolResult[list[dict]]:
+    list_r = list_tex_files(project_root, cookie_path)
     if not list_r.ok:
         return list_r
 
@@ -22,16 +25,23 @@ def find_unused_labels_and_refs(project_root: Path) -> ToolResult[list[dict]]:
     cites: set[str] = set()
 
     for rel in [f for f in list_r.data if f.endswith(".tex")]:
-        content = (project_root / rel).read_text(encoding="utf-8")
-        for i, line in enumerate(content.splitlines(), 1):
-            for m in _LABEL_RE.finditer(line):
-                labels[m.group(1)] = {"file": rel, "line": i}
-            for m in _REF_RE.finditer(line):
-                for key in [k.strip() for k in m.group(1).split(",")]:
-                    refs.setdefault(key, []).append({"file": rel, "line": i})
-            for m in _CITE_RE.finditer(line):
-                for key in [k.strip() for k in m.group(1).split(",")]:
-                    cites.add(key)
+        read = read_tex_file(project_root, rel, cookie_path)
+        if not read.ok:
+            return read
+        content = strip_comments(read.data["content"])
+        line, cursor = 1, 0
+        for match in _COMMAND_RE.finditer(content):
+            line += content.count("\n", cursor, match.start())
+            cursor = match.start()
+            keys = [key.strip() for key in match["keys"].split(",")]
+            if match["label"]:
+                labels[match["keys"].strip()] = {"file": rel, "line": line}
+            elif match["ref"]:
+                for key in keys:
+                    refs.setdefault(key, []).append({"file": rel, "line": line})
+            else:
+                cites.update(keys)
+
 
     for key, occs in refs.items():
         if key not in labels:
@@ -55,13 +65,16 @@ def find_unused_labels_and_refs(project_root: Path) -> ToolResult[list[dict]]:
 
     bib_keys: dict[str, dict] = {}
     for rel in [f for f in list_r.data if f.endswith(".bib")]:
-        content = (project_root / rel).read_text(encoding="utf-8")
+        read = read_tex_file(project_root, rel, cookie_path)
+        if not read.ok:
+            return read
+        content = strip_comments(read.data["content"])
         for i, line in enumerate(content.splitlines(), 1):
             m = re.match(r"^@\w+\s*\{\s*([^,\s]+)", line)
             if m:
                 bib_keys[m.group(1)] = {"file": rel, "line": i}
     for key, pos in bib_keys.items():
-        if key not in cites:
+        if key not in cites and "*" not in cites:
             findings.append(
                 Finding(
                     file=pos["file"], line=pos["line"], code="BIB_UNUSED",

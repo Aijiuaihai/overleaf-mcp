@@ -6,7 +6,9 @@ import difflib
 import json
 import re
 import stat
-from contextlib import contextmanager, nullcontext
+import time
+from collections import Counter
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Literal
@@ -53,6 +55,7 @@ class SyncState:
         self.directory = root / STATE_DIR
         self.file = self.directory / "state.json"
         self.project_id = project_id
+        self.remote_to_v: int | None = None
 
     def _check_directory(self) -> None:
         try:
@@ -82,8 +85,9 @@ class SyncState:
 
     def load(self) -> dict[str, str]:
         self._check_directory()
+        self.remote_to_v = None
         try:
-            payload = json.loads(read_regular(self.file))
+            payload = json.loads(read_regular(self.file, root=self.directory.parent))
         except FileNotFoundError:
             return {}
         except (ValueError, SyncError) as err:
@@ -99,16 +103,22 @@ class SyncState:
             raise SyncError("invalid hashes in local sync state")
         for path in files:
             path_parts(path)
+        version = payload.get("remote_to_v")
+        if type(version) is int and version >= 0:
+            self.remote_to_v = version
         return files
 
     def save(self, base: dict[str, str]) -> None:
         self._check_directory()
+        payload = {"version": _STATE_VERSION, "project_id": self.project_id, "files": base}
+        if self.remote_to_v is not None:
+            payload["remote_to_v"] = self.remote_to_v
         content = json.dumps(
-            {"version": _STATE_VERSION, "project_id": self.project_id, "files": base},
+            payload,
             sort_keys=True,
             indent=2,
         )
-        atomic_write(self.file, (content + "\n").encode())
+        atomic_write(self.file, (content + "\n").encode(), root=self.directory.parent)
 
 
 def _data(result: ToolResult):
@@ -123,17 +133,37 @@ class RemoteProject:
         self.project_id = project_id
         self.rules = rules
         self.csrf: str | None = None
+        self.socket: olsync.ProjectSocket | None = None
+        self.entities: dict[str, olsync.Entity] = {}
+        self.socket_folders: dict[str, str] = {}
+        self.expected_events: Counter[tuple] = Counter()
+        self.setup_error: str | None = None
+
+    def watch(self, stack: ExitStack) -> None:
+        try:
+            socket = stack.enter_context(olsync.ProjectSocket(self.session, self.project_id))
+            self.socket_folders, self.entities = self._tree(socket.project)
+        except SyncError as err:
+            self.setup_error = str(err)
+            return  # Planning can still use the verified ZIP and a one-shot tree.
+        self.socket = socket
 
     def snapshot(self) -> Snapshot:
         return zip_snapshot(_data(olsync.download_project(self.session, self.project_id)), self.rules)
 
     def folders(self) -> dict[str, str]:
+        if self.socket is not None:
+            return self.socket_folders.copy()
         tree = _data(olsync._fetch_project_tree(self.session, self.project_id))
+        return self._tree(tree)[0]
+
+    def _tree(self, tree: dict) -> tuple[dict[str, str], dict[str, olsync.Entity]]:
         roots = tree.get("rootFolder")
         if not isinstance(roots, list) or len(roots) != 1:
             raise SyncError("Overleaf returned an unexpected root folder")
         folders: dict[str, str] = {}
         ids: set[str] = set()
+        entities: dict[str, olsync.Entity] = {}
         layout = Snapshot()
 
         def visit(folder: Any, path: str) -> None:
@@ -153,16 +183,35 @@ class RemoteProject:
                 layout.add(path, "directory")
             folders[path] = folder_id
             ids.add(folder_id)
+            for key, kind in (("docs", "doc"), ("fileRefs", "file")):
+                items = folder.get(key, [])
+                if not isinstance(items, list):
+                    raise SyncError("invalid Overleaf project entities")
+                for item in items:
+                    child = child_path(item, path)
+                    if self.rules.ignored(child):
+                        continue
+                    entity_id = item.get("_id")
+                    if not isinstance(entity_id, str) or not olsync.valid_project_id(entity_id) or entity_id in ids:
+                        raise SyncError("invalid or duplicate Overleaf file ID")
+                    if child in entities:
+                        raise SyncError("duplicate Overleaf file path")
+                    layout.add(child, "file")
+                    entities[child] = olsync.Entity(entity_id, kind)
+                    ids.add(entity_id)
             for item in children:
-                name = item.get("name") if isinstance(item, dict) else None
-                if not isinstance(name, str) or len(path_parts(name)) != 1:
-                    raise SyncError("invalid folder name in Overleaf tree")
-                child = f"{path}/{name}" if path else name
+                child = child_path(item, path)
                 if not self.rules.ignored(child, directory=True):
                     visit(item, child)
 
+        def child_path(item: Any, parent: str) -> str:
+            name = item.get("name") if isinstance(item, dict) else None
+            if not isinstance(name, str) or len(path_parts(name)) != 1:
+                raise SyncError("invalid name in Overleaf tree")
+            return f"{parent}/{name}" if parent else name
+
         visit(roots[0], "")
-        return folders
+        return folders, entities
 
     def prepare_write(self) -> str:
         if self.csrf is None:
@@ -184,6 +233,9 @@ class RemoteProject:
                         self.session, self.project_id, self.prepare_write(), folders[parent], name
                     )
                 )
+                if self.socket is not None:
+                    self.socket_folders[child] = folder_id
+                    self.expected_events[("reciveNewFolder", folders[parent], folder_id, name)] += 1
                 folders[child] = folder_id
                 expected_folders[child] = folder_id
                 created = True
@@ -192,13 +244,64 @@ class RemoteProject:
             raise SyncError("remote target folder changed before upload")
         return folders[parent]
 
-    def upload(self, path: str, file: ProjectFile, folder_id: str) -> None:
-        name = path_parts(path)[-1]
-        success, message = olsync._upload_single_file(
-            self.session, self.project_id, self.prepare_write(), folder_id, name, file.content
-        )
-        if not success:
-            raise SyncError(message)
+    def upload(self, path: str, file: ProjectFile, folder_id: str) -> olsync.Entity | None:
+        return _data(olsync._upload_single_file(
+            self.session, self.project_id, self.prepare_write(), folder_id, path_parts(path)[-1], file.content
+        ))
+
+    def read_entity(self, entity: olsync.Entity) -> tuple[ProjectFile, int | None]:
+        if entity.kind == "file":
+            return ProjectFile(_data(olsync.download_file(self.session, self.project_id, entity.id))), None
+        if self.socket is None:
+            raise SyncError("Overleaf document read requires an editor connection")
+        doc = _data(self.socket.read_doc(entity.id))
+        return ProjectFile(doc.content), doc.version
+
+    def history(self) -> olsync.History:
+        return _data(olsync.fetch_history(self.session, self.project_id))
+
+    def verify_events(self) -> bool:
+        if self.socket is None:
+            return False
+        unexpected = False
+        for event in self.socket.changes():
+            signal = _event_signature(event)
+            if self.expected_events[signal] > 0:
+                self.expected_events[signal] -= 1
+            else:
+                unexpected = True
+        return not unexpected
+
+    def expect_upload(
+        self, path: str, parent: str, entity: olsync.Entity, previous: olsync.Entity | None,
+        version: int | None,
+    ) -> None:
+        if previous == entity and entity.kind == "doc":
+            self.expected_events[("otUpdateApplied", entity.id, version)] += 1
+        elif previous != entity:
+            if previous is not None:
+                self.expected_events[("removeEntity", previous.id)] += 1
+            name = path_parts(path)[-1]
+            event = "reciveNewDoc" if entity.kind == "doc" else "reciveNewFile"
+            self.expected_events[(event, parent, entity.id, name)] += 1
+        self.entities[path] = entity
+
+
+def _event_signature(event: olsync.ProjectEvent) -> tuple:
+    args = event.args
+    if event.name in {"reciveNewDoc", "reciveNewFile", "reciveNewFolder"} and len(args) >= 2:
+        node = args[1]
+        if isinstance(args[0], str) and isinstance(node, dict):
+            entity_id, name = node.get("_id"), node.get("name")
+            if isinstance(entity_id, str) and isinstance(name, str):
+                return event.name, args[0], entity_id, name
+    if event.name == "removeEntity" and args and isinstance(args[0], str):
+        return event.name, args[0]
+    if event.name == "otUpdateApplied" and args and isinstance(args[0], dict):
+        change = args[0]
+        if isinstance(change.get("doc"), str) and type(change.get("v")) is int:
+            return event.name, change["doc"], change["v"]
+    return (event.name,)
 
 
 def _digest(file: ProjectFile | None) -> str | None:
@@ -319,6 +422,179 @@ def _same_remote(before: Snapshot, after: Snapshot, data: dict) -> None:
         raise SyncError("remote content changed during sync; rerun sync status")
 
 
+def _expected_history(
+    history: olsync.History, before: olsync.History, path: str, old: olsync.Entity | None, entity: olsync.Entity,
+) -> bool:
+    cursor = before.head
+    if not history.covers(cursor):
+        return False
+    updates = [item for item in history.updates if item.end > cursor]
+    if not updates or any(item.origin != "upload" for item in updates):
+        return False
+    paths = set().union(*(item.paths for item in updates))
+    earlier_paths = frozenset()
+    if updates[0].start < cursor:
+        preceding = before.updates[-1]
+        # A History row may grow when adjacent uploads share an origin. Reuse
+        # only the prefix previously observed with the same range start.
+        if (preceding.start != updates[0].start or preceding.origin != updates[0].origin
+                or not preceding.paths.issubset(updates[0].paths)
+                or set(preceding.operations) != {op for op in updates[0].operations if op[0] < cursor}):
+            return False
+        earlier_paths = preceding.paths
+    ops = sorted((v, kind, name, new) for item in updates for v, kind, name, new in item.operations
+                 if v >= cursor)
+    if old is None:
+        return history.head == cursor + 1 and paths == earlier_paths and ops == [(cursor, "add", path, None)]
+    if old == entity and entity.kind == "doc":
+        return history.head == cursor + 1 and paths == earlier_paths | {path} and not ops
+    return history.head == cursor + 2 and paths == earlier_paths and ops == [
+        (cursor, "remove", path, None), (cursor + 1, "add", path, None),
+    ]
+
+
+@dataclass(frozen=True)
+class PushReadback:
+    file: ProjectFile | None
+    snapshot: Snapshot | None
+    reason: str | None = None
+
+    @property
+    def mode(self) -> str:
+        return "single_file" if self.snapshot is None else "zip_fallback"
+
+
+class PushChecks:
+    def __init__(
+        self, remote: RemoteProject, snapshot: Snapshot, folders: dict[str, str],
+        data: dict, initial_history: olsync.History | None, saved_cursor: int | None,
+    ):
+        self.remote = remote
+        self.snapshot = snapshot
+        self.folders = folders
+        self.data = data
+        self.history_before = initial_history
+        self.cursor = initial_history.head if initial_history is not None else None
+        if remote.socket is None or initial_history is None:
+            self.use_zip(remote.setup_error or "project tree or History unavailable during planning")
+        elif set(remote.entities) != snapshot.files.keys():
+            self.use_zip("project tree and planning ZIP contain different files")
+        elif saved_cursor is not None and not initial_history.covers(saved_cursor):
+            # The fresh planning ZIP establishes a new starting point when the old history is gone.
+            self.mark_zip("saved History version is outside the returned window")
+        else:
+            data["verification_mode"] = "single_file"
+
+    def mark_zip(self, reason: str) -> None:
+        self.data["verification_mode"] = "zip_fallback"
+        self.data.setdefault("verification_fallback", reason)
+
+    def use_zip(self, reason: str) -> None:
+        self.mark_zip(reason)
+        self.cursor = None
+        self.remote.socket = None
+
+    def zip_guard(self, reason: str, *, conflict: bool = False) -> None:
+        self.use_zip(reason)
+        current = self.remote.snapshot()
+        _same_remote(self.snapshot, current, self.data)
+        if conflict or self.remote.folders() != self.folders:
+            raise SyncError("remote project changed during sync; rerun sync status")
+
+    def guard_signals(self) -> bool:
+        try:
+            history = self.remote.history()
+            if history.head != self.cursor or not self.remote.verify_events():
+                return False
+            self.history_before = history
+            return True
+        except SyncError as err:
+            self.zip_guard(f"could not check History or WebSocket before upload ({err})")
+            return True
+
+    def before(self, path: str) -> tuple[str, olsync.Entity | None, int | None]:
+        parent = "/".join(path_parts(path)[:-1])
+        needs_folder = parent not in self.folders
+        if needs_folder and self.cursor is not None and not self.guard_signals():
+            self.zip_guard("unexpected remote version or project event before folder creation", conflict=True)
+        if self.cursor is None and needs_folder:
+            _same_remote(self.snapshot, self.remote.snapshot(), self.data)
+        folder_id = self.remote.ensure_parent(path, self.folders)
+        if self.cursor is None:
+            _same_remote(self.snapshot, self.remote.snapshot(), self.data)
+            return folder_id, None, None
+
+        entity = self.remote.entities.get(path)
+        planned = self.snapshot.files.get(path)
+        if (entity is None) != (planned is None) or path in self.folders:
+            self.zip_guard("remote target changed type or path before upload", conflict=True)
+        version = None
+        if entity is not None:
+            try:
+                file, version = self.remote.read_entity(entity)
+            except SyncError:
+                self.zip_guard("could not read the existing remote file before upload")
+                return folder_id, None, None
+            if _digest(file) != _digest(planned):
+                self.zip_guard("single-file content changed before upload", conflict=True)
+        if not self.guard_signals():
+            self.zip_guard("unexpected remote version or project event before upload", conflict=True)
+        return folder_id, entity, version
+
+    def _after_history(self, path: str, old: olsync.Entity | None, entity: olsync.Entity) -> str | None:
+        try:
+            for delay in (0, 0.25, 0.5):
+                if delay:
+                    time.sleep(delay)
+                history = self.remote.history()
+                if not self.remote.verify_events():
+                    return "remote project changed during sync"
+                if history.head != self.cursor:
+                    if _expected_history(history, self.history_before, path, old, entity):
+                        self.cursor = history.head
+                        return None
+                    return "unexpected Overleaf History update after upload"
+        except SyncError as err:
+            return f"could not check History or WebSocket after upload ({err})"
+        return "Overleaf History has not recorded the upload yet"
+
+    def readback(
+        self, path: str, file: ProjectFile, folder: str, old: olsync.Entity | None, version: int | None,
+        entity: olsync.Entity | None,
+    ) -> PushReadback:
+        reason = None
+        if self.cursor is not None and entity is not None:
+            self.remote.expect_upload(path, folder, entity, old, version)
+            try:
+                actual, doc_version = self.remote.read_entity(entity)
+            except SyncError:
+                actual, doc_version = None, None
+            if doc_version is not None and old == entity and version is not None and doc_version != version + 1:
+                reason = "unexpected Overleaf document version after upload"
+            else:
+                reason = self._after_history(path, old, entity)
+            if reason is not None:
+                self.use_zip(reason)
+            elif _digest(actual) == file.digest:
+                return PushReadback(actual, None)
+            else:
+                self.mark_zip("single-file read-back unavailable or did not match SHA-256")
+        else:
+            self.use_zip("upload metadata or single-file verification unavailable")
+        current = self.remote.snapshot()
+        return PushReadback(current.files.get(path), current, reason)
+
+    def finish(self, path: str, content: ProjectFile, checked: Snapshot | None, reason: str | None) -> None:
+        self.snapshot.add(path, "file")
+        self.snapshot.files[path] = content
+        if checked is not None:
+            _same_remote(self.snapshot, checked, self.data)
+            if self.remote.folders() != self.folders:
+                raise SyncError("remote folders changed during sync; rerun sync status")
+        if reason and reason.startswith(("unexpected", "remote project changed")):
+            raise SyncError(f"{reason}; rerun sync status")
+
+
 def _apply(
     root: Path,
     state: SyncState,
@@ -330,6 +606,7 @@ def _apply(
     previous: Snapshot,
     folders: dict[str, str],
     data: dict,
+    initial_history: olsync.History | None,
 ) -> ToolResult[dict]:
     _check_policy(root, cookie_path, rules)
     for entry in data["files"]:
@@ -342,53 +619,33 @@ def _apply(
 
     data["completed"] = []
     pull_snapshot = None
-    next_folder_id = None
-    next_folder_error = None
     path = None
     operations = data["operations"]
+    push = PushChecks(remote, previous, folders, data, initial_history, state.remote_to_v) if any(
+        entry["state"] == "push" for entry in operations
+    ) else None
     try:
-        for index, operation in enumerate(operations):
+        for operation in operations:
             path = operation["path"]
             direction = operation["state"]
             planned_local = local.files.get(path)
             _check_policy(root, cookie_path, rules)
             if direction == "push":
-                if next_folder_error is not None:
-                    raise next_folder_error
-                if next_folder_id is None:
-                    parent = "/".join(path_parts(path)[:-1])
-                    if parent not in folders:
-                        _check_local(root, path, planned_local)
-                        _same_remote(previous, remote.snapshot(), data)
-                    folder_id = remote.ensure_parent(path, folders)
-                    current = remote.snapshot()
-                    _same_remote(previous, current, data)
-                else:
-                    folder_id, current = next_folder_id, previous
-                    next_folder_id = None
-                if current.layout.get(path) == "directory":
-                    raise SyncError(f"remote target became a directory: {path}")
+                _check_local(root, path, planned_local)
+                folder_id, old, version = push.before(path)
                 _check_local(root, path, planned_local)
                 _check_policy(root, cookie_path, rules)
-
-                remote.upload(path, planned_local, folder_id)
-
-                # For an existing next parent, resolve its ID before fetching this
-                # read-back. The same fresh ZIP can then guard the next upload.
-                if index + 1 < len(operations):
-                    upcoming = operations[index + 1]["path"]
-                    parent = "/".join(path_parts(upcoming)[:-1])
-                    if parent in folders:
-                        try:
-                            next_folder_id = remote.ensure_parent(upcoming, folders)
-                        except (SyncError, OSError) as err:
-                            # Finish verifying the upload already sent before stopping.
-                            next_folder_error = err
-                verified = remote.snapshot()
-                if _digest(verified.files.get(path)) != planned_local.digest:
-                    data["verification_failed"] = _entry(path, base, local, verified)
+                receipt = remote.upload(path, planned_local, folder_id)
+                readback = push.readback(path, planned_local, folder_id, old, version, receipt)
+                if _digest(readback.file) != planned_local.digest:
+                    data["verification_failed"] = _entry(path, base, local, readback.snapshot)
+                    if receipt is not None and receipt.kind == "doc" and readback.file is not None and (
+                        readback.file.content == planned_local.content.replace(b"\r\n", b"\n")
+                    ):
+                        data["verification_failed"]["reason"] = "crlf_normalized"
+                        raise SyncError("Overleaf normalized CRLF to LF; convert the local document to LF before retrying")
                     raise SyncError("Overleaf read-back did not match the uploaded SHA-256")
-                previous.files[path] = planned_local
+                state.remote_to_v = push.cursor
                 content = planned_local
             else:
                 if pull_snapshot is None:
@@ -401,21 +658,43 @@ def _apply(
                     _check_policy(root, cookie_path, rules)
                     _check_local(root, path, planned_local)
 
-                target = local_target(root, path, create_parents=True)
-                atomic_write(target, content.content, check=check, create_only=planned_local is None)
+                target = local_target(root, path)
+                atomic_write(target, content.content, root=root, check=check, create_only=planned_local is None)
                 _check_local(root, path, content)
 
             base[path] = content.digest
             state.save(base)
-            data["completed"].append({"path": path, "action": direction, "sha256": content.digest})
+            completed = {"path": path, "action": direction, "sha256": content.digest}
             if direction == "push":
-                _same_remote(previous, verified, data)
+                completed["verification_mode"] = readback.mode
+            data["completed"].append(completed)
+            if direction == "push":
+                push.finish(path, content, readback.snapshot, readback.reason)
                 _check_local(root, path, planned_local)
-                previous = verified
 
         path = None
-        if pull_snapshot is not None and not folders:
-            _same_remote(previous, remote.snapshot(), data)
+        if pull_snapshot is not None and operations[-1]["state"] == "pull":
+            # The copied snapshot and its Base are already committed. A later
+            # remote change affects freshness, rather than undoing the pull.
+            try:
+                fresh = remote.snapshot()
+                fresh_folders = remote.folders()
+                for folder in fresh_folders.keys() - {""}:
+                    fresh.add(folder, "directory")
+            except (SyncError, OSError) as err:
+                data.update(consistent=None, post_pull_verification="unavailable", verification_error=str(err))
+                return ok(data)
+            try:
+                _same_remote(previous, fresh, data)
+            except SyncError:
+                data.update(consistent=False, post_pull_verification="remote_changed")
+                return ok(data)
+            previous = fresh
+            folders = fresh_folders
+            data["post_pull_verification"] = "checked"
+
+        for folder in folders.keys() - {""}:
+            previous.add(folder, "directory")
         latest_local = local_snapshot(root, rules, tracked=base.keys() | previous.files.keys())
         data["consistent"] = (
             latest_local.hashes() == previous.hashes()
@@ -479,8 +758,17 @@ def sync(
                 rules.ignored(name) for name in selected or ()
             ):
                 return fail("path is excluded from sync")
-            with olsync.open_session(auth.data) as session:
+            with olsync.open_session(auth.data) as session, ExitStack() as socket_stack:
                 remote = RemoteProject(session, project_id, rules)
+                initial_history = None
+                if writing and (action in {"push", "project"} or (action == "resolve" and resolution.keep == "local")):
+                    remote.watch(socket_stack)
+                    if remote.socket is not None:
+                        try:
+                            initial_history = remote.history()
+                        except SyncError as err:
+                            remote.setup_error = str(err)
+                            remote.socket = None
                 snapshot = remote.snapshot()
                 local = local_snapshot(root, rules, tracked=base.keys() | snapshot.files.keys())
                 managed = {
@@ -524,7 +812,7 @@ def sync(
                 folders = {}
                 wants_push = any(entry["state"] == "push" for entry in operations)
                 folder_error = None
-                if action == "status" or wants_push:
+                if action in {"status", "verify", "pull", "project", "resolve"} or wants_push:
                     try:
                         folders = remote.folders()
                         for folder in folders.keys() - {""}:
@@ -556,7 +844,9 @@ def sync(
                     "conflicts": conflicts,
                     "unlisted_local_files": local.unlisted,
                     "held_deletions": [entry for entry in entries if entry["state"] == "deletion_held"],
-                    "consistent": not conflicts and local.hashes() == snapshot.hashes(),
+                    "consistent": None if folder_error else (
+                        not namespace_conflicts(local, snapshot) and local.hashes() == snapshot.hashes()
+                    ),
                 }
                 if resolution_diff is not None:
                     data["resolution"] = resolution_diff
@@ -573,6 +863,8 @@ def sync(
                         for entry in entries
                         if (name := entry["path"]) == path or (path is None and entry["state"] != "equal")
                     ]
+                if action == "verify" and folder_error:
+                    return ToolResult(ok=False, data=data, error=folder_error)
                 if not writing:
                     return ok(data)
                 if conflicts:
@@ -580,10 +872,14 @@ def sync(
                         ok=False, data=data, error="sync blocked by conflicts",
                         suggestion="Resolve the listed conflicts locally or in Overleaf and rerun dry-run.",
                     )
+                if folder_error:
+                    return ToolResult(ok=False, data=data, error=folder_error)
                 if wants_push:
-                    if folder_error:
-                        return ToolResult(ok=False, data=data, error=folder_error)
                     remote.prepare_write()
-                return _apply(root, state, base, rules, cookie_path, local, remote, snapshot, folders, data)
+                else:
+                    remote.socket = None  # The pull's final namespace check needs a fresh tree.
+                return _apply(
+                    root, state, base, rules, cookie_path, local, remote, snapshot, folders, data, initial_history,
+                )
     except (SyncError, OSError) as err:
         return fail(str(err))

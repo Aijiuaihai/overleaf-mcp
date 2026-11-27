@@ -1,57 +1,69 @@
 """Run latexmk and translate its log into structured errors."""
 import subprocess
+import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from overleaf_mcp.capability import detect_capabilities
-from overleaf_mcp.security.paths import resolve_inside_root
 from overleaf_mcp.tools.explain_log import explain_log
+from overleaf_mcp.tools.sync_files import SyncError, atomic_write, local_target, read_regular, workspace_file
 from overleaf_mcp.types import ToolResult, fail, ok
 
+LaTeXEngine = Literal["pdflatex", "xelatex", "lualatex"]
+_ENGINE_FLAGS = {"pdflatex": "-pdf", "xelatex": "-pdfxe", "lualatex": "-pdflua"}
 
-def compile_file(project_root: Path, rel_path: str) -> ToolResult[dict[str, Any]]:
-    caps = detect_capabilities()
-    if not caps["latexmk"].available:
-        return fail("latexmk not installed", caps["latexmk"].suggestion)
-    resolved = resolve_inside_root(project_root, rel_path)
-    if not resolved.ok:
-        return resolved
-    target: Path = resolved.data
 
-    out_dir = project_root / ".build"
-    out_dir.mkdir(exist_ok=True)
+def compile_file(
+    project_root: Path,
+    rel_path: str,
+    engine: LaTeXEngine = "pdflatex",
+    cookie_path: str | None = None,
+) -> ToolResult[dict[str, Any]]:
+    if engine not in _ENGINE_FLAGS:
+        return fail("engine must be pdflatex, xelatex or lualatex")
+    cap = detect_capabilities()["latexmk"]
+    if not cap.available:
+        return fail("latexmk not installed", cap.suggestion)
 
-    # We deliberately omit -halt-on-error. With nonstopmode latexmk still exits with
-    # non-zero on errors, but allows pdflatex to finish the run and write a complete
-    # .log file that explain_log can parse. With -halt-on-error, pdflatex can abort
-    # before the log is fully flushed on some platforms (observed on Ubuntu TeX Live).
-    result = subprocess.run(
-        [
-            "latexmk",
-            "-pdf",
-            "-interaction=nonstopmode",
-            "-file-line-error",
-            f"-outdir={out_dir}",
-            str(target),
-        ],
-        cwd=str(project_root),
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
+    root = project_root.resolve()
+    try:
+        target = workspace_file(root, rel_path, cookie_path)
+        if not target.is_file():
+            return fail("LaTeX source file does not exist")
+        out_dir = local_target(root, ".build/output", create_parents=True).parent
+        base = target.stem
+        with tempfile.TemporaryDirectory(prefix="latexmk-", dir=out_dir) as directory:
+            scratch = Path(directory)
+            # Nonstop mode lets the engine finish writing its diagnostic log.
+            result = subprocess.run(
+                [
+                    "latexmk", "-norc", _ENGINE_FLAGS[engine], "-no-shell-escape",
+                    "-interaction=nonstopmode", "-file-line-error",
+                    f"-outdir={scratch.relative_to(root).as_posix()}",
+                    "./" + target.relative_to(root).as_posix(),
+                ],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=120,
+                check=False,
+            )
+            try:
+                log = read_regular(scratch / f"{base}.log", root=root)
+            except FileNotFoundError:
+                log = b""
+            if log:
+                atomic_write(out_dir / f"{base}.log", log, root=root)
+            if result.returncode == 0:
+                pdf = read_regular(scratch / f"{base}.pdf", root=root)
+                atomic_write(out_dir / f"{base}.pdf", pdf, root=root)
+    except subprocess.TimeoutExpired:
+        return fail("latexmk timed out after 120 seconds")
+    except (OSError, SyncError, ValueError) as err:
+        return fail(f"compile failed: {err}")
 
-    base = target.stem
-    log_path = out_dir / f"{base}.log"
-    raw_log = ""
-    if log_path.exists():
-        try:
-            raw_log = log_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            pass
-    if not raw_log:
-        raw_log = (result.stdout or "") + "\n" + (result.stderr or "")
-
+    raw_log = log.decode("utf-8", errors="replace") or (result.stdout or "") + "\n" + (result.stderr or "")
     parsed = explain_log(raw_log)
     if not parsed.ok:
         return fail("log parse failed")

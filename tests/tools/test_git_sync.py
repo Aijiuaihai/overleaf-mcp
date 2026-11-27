@@ -175,3 +175,26 @@ def test_git_pull_does_not_checkout_protected_incoming_paths(tmp_path):
     assert not result.ok and "Git checkout contains protected paths" in result.error
     assert (local / "main.tex").read_bytes() == initial
     assert not (local / ".overleaf-sync").exists()
+
+
+def test_git_push_preserves_configured_author_identity(tmp_path):
+    remote, local = _make_fake_remote(tmp_path)
+    assert pull_from_overleaf(local, str(remote), "fixture").ok
+    _git_output(local, "config", "user.name", "Paper Author")
+    _git_output(local, "config", "user.email", "paper-author@example.invalid")
+    (local / "main.tex").write_text("edited\n")
+    assert push_to_overleaf(local, str(remote), "fixture", "update").ok
+    assert _git_output(remote, "log", "-1", "--format=%an <%ae>") == (
+        "Paper Author <paper-author@example.invalid>"
+    )
+
+
+def test_git_status_preserves_unicode_and_reports_both_sides_of_a_rename(tmp_path):
+    remote, local = _make_fake_remote(tmp_path)
+    assert pull_from_overleaf(local, str(remote), "fixture").ok
+    _git_output(local, "mv", "main.tex", "正文 第一章.tex")
+    (local / "参考文献.bib").write_text("@article{fixture}")
+    result = overleaf_status(local)
+    assert result.ok
+    assert set(result.data["changed_files"]) == {"正文 第一章.tex", "参考文献.bib"}
+    assert result.data["renamed_files"] == [{"from": "main.tex", "to": "正文 第一章.tex"}]

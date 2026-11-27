@@ -6,25 +6,31 @@ import hashlib
 import io
 import os
 import stat
-import tempfile
 import unicodedata
 import zipfile
+import zlib
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path, PureWindowsPath
-from typing import Callable, Collection
+from typing import BinaryIO, Callable, Collection, Iterator
+from uuid import uuid4
 
 from pathspec import GitIgnoreSpec
 
 STATE_DIR = ".overleaf-sync"
 IGNORE_FILE = ".overleafignore"
 INCLUDE_FILE = ".overleafinclude"
+MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
+MAX_FILE_BYTES = 64 * 1024 * 1024
+MAX_PROJECT_BYTES = 256 * 1024 * 1024
+MAX_ZIP_ENTRIES = 20_000
 
 _GIT_PROJECT_FILES = {".gitignore", ".gitattributes", ".gitmodules", ".gitkeep", ".github"}
 _PRIVATE = (
     ".git", ".gitignore", ".gitattributes", ".gitmodules", ".gitconfig", ".git-credentials",
     ".gitkeep", ".github", ".hg", ".svn",
-    ".olauth", ".olauth.*", "*.olauth", ".env", ".env.*", "*.env", ".envrc", ".envrc.*",
+    ".olauth", ".olauth.*", "*.olauth", ".env*", "*.env",
     ".netrc", "_netrc",
     ".npmrc", ".pypirc", ".ssh", ".aws", ".gnupg", ".codex", ".claude", ".mcp.json",
     "auth.json", "token.json", ".secrets",
@@ -32,6 +38,9 @@ _PRIVATE = (
     "credentials", "credentials.*", "secrets", "secrets.*",
     STATE_DIR, IGNORE_FILE, INCLUDE_FILE,
 )
+_LOCAL_TOOL_PRIVATE = {
+    ".venv", ".build", "latexmkrc", ".latexmkrc", "chktexrc", ".chktexrc",
+}
 _DEFAULT_IGNORE = (
     ".build", "build", ".venv", "node_modules", "__pycache__", ".pytest_cache",
     ".DS_Store", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "README.md",
@@ -68,29 +77,81 @@ def path_key(path: str) -> str:
     return unicodedata.normalize("NFC", path).casefold()
 
 
-def read_regular(path: Path) -> bytes:
-    """Read a single-link regular file, without following a final symlink."""
-    before = path.lstat()
-    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or is_reparse_point(before):
-        raise SyncError("expected a regular file without links")
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    with os.fdopen(fd, "rb") as stream:
-        opened = os.fstat(stream.fileno())
-        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or not os.path.samestat(before, opened):
-            raise SyncError("file changed while opening")
-        content = stream.read()
-        after = os.fstat(stream.fileno())
-        if (
-            after.st_nlink != 1
-            or not os.path.samestat(after, path.lstat())
-            or (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
-            != (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)
-        ):
-            raise SyncError("file changed while reading")
-        return content
+def is_regular_unlinked(info: os.stat_result) -> bool:
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not is_reparse_point(info)
 
 
-class IgnoreRules:
+@contextmanager
+def _workspace_entry(
+    target: Path, root: Path | None, *, create_parents: bool = False,
+) -> Iterator[tuple[str | Path, int | None]]:
+    """Anchor path resolution to the workspace on platforms with directory descriptors."""
+    if root is None:
+        yield target, None
+        return
+    relative = target.relative_to(root).as_posix()
+    parts = path_parts(relative)
+    if os.name != "posix":
+        yield local_target(root, relative, create_parents=create_parents), None
+        return
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    anchor = os.open(root, flags)
+    try:
+        for part in parts[:-1]:
+            if create_parents:
+                try:
+                    os.mkdir(part, dir_fd=anchor)
+                except FileExistsError:
+                    pass
+            child = os.open(part, flags, dir_fd=anchor)
+            os.close(anchor)
+            anchor = child
+        yield parts[-1], anchor
+    finally:
+        os.close(anchor)
+
+
+def _entry_stat(name: str | Path, anchor: int | None) -> os.stat_result | None:
+    try:
+        return os.stat(name, dir_fd=anchor, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _revision(info: os.stat_result | None) -> tuple | None:
+    if info is None:
+        return None
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def read_regular(path: Path, *, root: Path | None = None, limit: int = MAX_FILE_BYTES) -> bytes:
+    """Read a bounded single-link regular file, without following symlinks."""
+    with _workspace_entry(path, root) as (name, anchor):
+        before = _entry_stat(name, anchor)
+        if before is None:
+            raise FileNotFoundError(path)
+        if not is_regular_unlinked(before):
+            raise SyncError("expected a regular file without links")
+        if before.st_size > limit:
+            raise SyncError(f"file exceeds the {limit}-byte read limit")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(name, flags, dir_fd=anchor)
+        with os.fdopen(fd, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            revision = _revision(opened)
+            if not is_regular_unlinked(opened) or _revision(before) != revision:
+                raise SyncError("file changed while opening")
+            content = stream.read(min(limit, opened.st_size) + 1)
+            if len(content) > limit:
+                raise SyncError(f"file exceeds the {limit}-byte read limit")
+            if _revision(os.fstat(stream.fileno())) != revision or _revision(_entry_stat(name, anchor)) != revision:
+                raise SyncError("file changed while reading")
+            return content
+
+
+class ProtectedPaths:
     def __init__(self, root: Path, cookie_path: str | None):
         self.cookie_paths = set()
         if cookie_path:
@@ -98,6 +159,21 @@ class IgnoreRules:
             for candidate in (configured, configured.resolve()):
                 if candidate.is_relative_to(root):
                     self.cookie_paths.add(path_key(candidate.relative_to(root).as_posix()))
+
+    def protected(self, path: str, *, git_project: bool = False) -> bool:
+        return (
+            any(
+                fnmatchcase(part.casefold(), pattern.casefold())
+                for part in path_parts(path) for pattern in _PRIVATE
+                if not git_project or pattern not in _GIT_PROJECT_FILES
+            )
+            or path_key(path) in self.cookie_paths
+        )
+
+
+class IgnoreRules(ProtectedPaths):
+    def __init__(self, root: Path, cookie_path: str | None):
+        super().__init__(root, cookie_path)
         self.spec, ignored_digest = self._load(root / IGNORE_FILE, _DEFAULT_IGNORE)
         self.includes, included_digest = self._load(root / INCLUDE_FILE)
         self.fingerprint = (ignored_digest, included_digest, sorted(self.cookie_paths))
@@ -105,7 +181,7 @@ class IgnoreRules:
     @staticmethod
     def _load(path: Path, defaults: tuple[str, ...] = ()) -> tuple[GitIgnoreSpec, str | None]:
         try:
-            content = read_regular(path)
+            content = read_regular(path, root=path.parent)
         except FileNotFoundError:
             return GitIgnoreSpec.from_lines(defaults), None
         except (OSError, SyncError) as err:
@@ -120,16 +196,6 @@ class IgnoreRules:
 
     def allows_new(self, path: str) -> bool:
         return self.fingerprint[1] is None or self.includes.match_file(path)
-
-    def protected(self, path: str, *, git_project: bool = False) -> bool:
-        return (
-            any(
-                fnmatchcase(part.casefold(), pattern.casefold())
-                for part in path_parts(path) for pattern in _PRIVATE
-                if not git_project or pattern not in _GIT_PROJECT_FILES
-            )
-            or path_key(path) in self.cookie_paths
-        )
 
     def ignored(self, path: str, *, directory: bool = False, git_project: bool = False) -> bool:
         parts = path_parts(path)
@@ -201,26 +267,35 @@ def is_reparse_point(info: os.stat_result) -> bool:
 
 
 def local_snapshot(
-    root: Path, rules: IgnoreRules, *, tracked: Collection[str] | None = None
+    root: Path, rules: IgnoreRules, *, tracked: Collection[str] | None = None,
+    excluding: Collection[str] = (),
 ) -> Snapshot:
     snapshot = Snapshot()
+    total = 0
 
     def walk(directory: Path) -> None:
+        nonlocal total
         for path in sorted(directory.iterdir()):
             relative = path.relative_to(root).as_posix()
             mode = path.lstat()
             is_directory = stat.S_ISDIR(mode.st_mode)
-            if rules.ignored(relative, directory=is_directory):
+            if relative in excluding or rules.ignored(relative, directory=is_directory):
                 continue
             if is_directory and not is_reparse_point(mode):
                 snapshot.add(relative, "directory")
                 walk(path)
-            elif stat.S_ISREG(mode.st_mode) and mode.st_nlink == 1:
+            elif is_regular_unlinked(mode):
                 snapshot.add(relative, "file")
                 if tracked is not None and relative not in tracked and not rules.allows_new(relative):
                     snapshot.unlisted.append(relative)
                 else:
-                    snapshot.files[relative] = ProjectFile(read_regular(local_target(root, relative)))
+                    if mode.st_size > MAX_PROJECT_BYTES - total:
+                        raise SyncError("local project exceeds the snapshot size limit")
+                    content = read_regular(
+                        root / relative, root=root, limit=min(MAX_FILE_BYTES, MAX_PROJECT_BYTES - total),
+                    )
+                    total += len(content)
+                    snapshot.files[relative] = ProjectFile(content)
             else:
                 snapshot.add(relative, "blocked")
 
@@ -229,11 +304,18 @@ def local_snapshot(
 
 
 def zip_snapshot(content: bytes, rules: IgnoreRules) -> Snapshot:
+    if len(content) > MAX_ARCHIVE_BYTES:
+        raise SyncError("compressed project ZIP exceeds the size limit")
     snapshot = Snapshot()
     seen: set[str] = set()
+    total = 0
+    files = {}
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            for entry in archive.infolist():
+            entries = archive.infolist()
+            if len(entries) > MAX_ZIP_ENTRIES:
+                raise SyncError("project ZIP contains too many entries")
+            for entry in entries:
                 directory = entry.is_dir()
                 path = entry.orig_filename.removesuffix("/") if directory else entry.orig_filename
                 parts = path_parts(path)
@@ -251,8 +333,17 @@ def zip_snapshot(content: bytes, rules: IgnoreRules) -> Snapshot:
                     snapshot.add("/".join(parts[:index]), "directory")
                 snapshot.add(path, "directory" if directory else "file")
                 if not directory:
-                    snapshot.files[path] = ProjectFile(archive.read(entry))
-    except (zipfile.BadZipFile, NotImplementedError, RuntimeError) as err:
+                    total += entry.file_size
+                    if entry.file_size > MAX_FILE_BYTES or total > MAX_PROJECT_BYTES:
+                        raise SyncError("project ZIP exceeds the expanded size limit")
+                    files[path] = entry
+            for path, entry in files.items():
+                with archive.open(entry) as stream:
+                    data = stream.read(entry.file_size + 1)
+                if len(data) != entry.file_size:
+                    raise SyncError("project ZIP entry size differs from its header")
+                snapshot.files[path] = ProjectFile(data)
+    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, zlib.error, EOFError) as err:
         raise SyncError("invalid or unsupported project ZIP") from err
     return snapshot
 
@@ -274,31 +365,86 @@ def local_target(root: Path, path: str, *, create_parents: bool = False) -> Path
     return root.joinpath(*parts)
 
 
+def ensure_local_directory(root: Path, path: str) -> None:
+    target = root.joinpath(*path_parts(path), "placeholder")
+    with _workspace_entry(target, root, create_parents=True):
+        pass
+
+
 def local_file(root: Path, path: str) -> ProjectFile | None:
     try:
-        return ProjectFile(read_regular(local_target(root, path)))
+        return ProjectFile(read_regular(root.joinpath(*path_parts(path)), root=root))
     except FileNotFoundError:
         return None
+
+
+def workspace_file(root: Path, path: str | Path, cookie_path: str | None = None) -> Path:
+    """Validate an agent-selected file path without resolving aliases outside the root."""
+    root = root.resolve()
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    if not candidate.is_relative_to(root):
+        raise SyncError("path outside project root")
+    relative = candidate.relative_to(root).as_posix()
+    if ProtectedPaths(root, cookie_path).protected(relative) or any(
+        part.casefold() in _LOCAL_TOOL_PRIVATE or part.casefold().startswith(".overleaf-tmp-")
+        for part in path_parts(relative)
+    ):
+        raise SyncError("path is protected")
+    target = local_target(root, relative)
+    before = _entry_stat(target, None)
+    if before is not None and not is_regular_unlinked(before):
+        raise SyncError("expected a regular file without links")
+    return target
+
+
+@contextmanager
+def atomic_output(
+    target: Path,
+    *,
+    root: Path,
+    check: Callable[[], None] | None = None,
+    create_only: bool = False,
+) -> Iterator[BinaryIO]:
+    with _workspace_entry(target, root, create_parents=True) as (name, anchor):
+        before = _entry_stat(name, anchor)
+        if before is not None and (create_only or not is_regular_unlinked(before)):
+            raise SyncError("output path already exists or is not a regular unlinked file")
+        temporary = f".overleaf-tmp-{uuid4().hex}"
+        scratch = temporary if anchor is not None else target.parent / temporary
+        fd = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=anchor)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                yield stream
+                stream.flush()
+                os.fsync(stream.fileno())
+            if anchor is not None and not os.path.samestat(target.parent.lstat(), os.fstat(anchor)):
+                raise SyncError("output directory changed during write")
+            if anchor is None:
+                local_target(root, target.relative_to(root).as_posix())
+            if check is not None:
+                check()
+            if _revision(_entry_stat(name, anchor)) != _revision(before):
+                raise SyncError("output file changed during write")
+            if before is None:
+                os.link(scratch, name, src_dir_fd=anchor, dst_dir_fd=anchor)
+            else:
+                os.replace(scratch, name, src_dir_fd=anchor, dst_dir_fd=anchor)
+        finally:
+            try:
+                os.unlink(scratch, dir_fd=anchor)
+            except FileNotFoundError:
+                pass
 
 
 def atomic_write(
     target: Path,
     content: bytes,
     *,
+    root: Path,
     check: Callable[[], None] | None = None,
     create_only: bool = False,
 ) -> None:
-    fd, name = tempfile.mkstemp(prefix=".overleaf-tmp-", dir=target.parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if check is not None:
-            check()
-        if create_only:
-            os.link(name, target)
-        else:
-            os.replace(name, target)
-    finally:
-        Path(name).unlink(missing_ok=True)
+    with atomic_output(target, root=root, check=check, create_only=create_only) as stream:
+        stream.write(content)

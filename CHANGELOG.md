@@ -10,8 +10,23 @@ All notable changes to this project are documented here. This project adheres to
   single-file conflict resolution with reviewed hashes for both copies.
 - Apply shared path protection to ZIP import and pin Premium Git operations to
   the configured upstream. Retry pending Git commits without requiring a new edit.
-- Reuse verified reads between uploads to existing folders while keeping pre-write checks.
+- Reuse one editor WebSocket for push checks and route read-back by the upload
+  receipt's entity type. Use History and project events to detect drift, retain
+  the planning ZIP, and fall back when single-file verification is unavailable.
+- Persist the confirmed History version and surface ZIP fallback and CRLF
+  normalization in sync results.
 - Add opt-in live regression coverage for a separately identified Cloud test project.
+- Protect credentials and project metadata in local tools, and confine ZIP
+  output to the workspace with atomic writes and bounded archive reads.
+- Report remote empty-directory collisions in pull and verify. Distinguish
+  applied pulls from post-pull freshness checks.
+- Back off ZIP reads on rate limits and interrupted transfers, report mutation
+  retry hints, and surface legacy Socket.IO errors and disconnects.
+- Preserve configured Git author details and Unicode rename paths. Submit the
+  Git token only to password prompts.
+- Support XeLaTeX and LuaLaTeX, report LaTeX tool timeouts, isolate formatter
+  logs, and recognize citations with optional arguments. Remove unused Socket.IO
+  client dependencies.
 
 ## 1.0.1 — 2026-07-06
 

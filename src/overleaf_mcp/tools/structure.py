@@ -4,31 +4,37 @@ from pathlib import Path
 from typing import Any
 
 from overleaf_mcp.parse import Command, tokenize
-from overleaf_mcp.tools.files import list_tex_files
+from overleaf_mcp.tools.files import list_tex_files, read_tex_file
 from overleaf_mcp.types import ToolResult, ok
 
 _SECTION_CMDS = {"part", "chapter", "section", "subsection", "subsubsection"}
 _TEX_ROOT_RE = re.compile(r"%\s*!TeX\s+root\s*=\s*(\S+)", re.IGNORECASE)
 
 
-def get_project_structure(project_root: Path) -> ToolResult[dict[str, Any]]:
-    list_r = list_tex_files(project_root)
+def get_project_structure(project_root: Path, cookie_path: str | None = None) -> ToolResult[dict[str, Any]]:
+    list_r = list_tex_files(project_root, cookie_path)
     if not list_r.ok:
         return list_r
 
     files = list_r.data
     tex_files = [f for f in files if f.endswith(".tex")]
 
-    main_file: str | None = None
+    sources = {}
     for rel in tex_files:
-        content = (project_root / rel).read_text(encoding="utf-8")
+        read = read_tex_file(project_root, rel, cookie_path)
+        if not read.ok:
+            return read
+        sources[rel] = read.data["content"]
+
+    main_file: str | None = None
+    for rel, content in sources.items():
         m = _TEX_ROOT_RE.search(content)
         if m:
             main_file = m.group(1)
             break
     if main_file is None:
-        for rel in tex_files:
-            if "\\documentclass" in (project_root / rel).read_text(encoding="utf-8"):
+        for rel, content in sources.items():
+            if "\\documentclass" in content:
                 main_file = rel
                 break
 
@@ -37,8 +43,7 @@ def get_project_structure(project_root: Path) -> ToolResult[dict[str, Any]]:
     inputs: list[str] = []
     class_files = [f for f in files if f.endswith((".cls", ".sty"))]
 
-    for rel in tex_files:
-        content = (project_root / rel).read_text(encoding="utf-8")
+    for rel, content in sources.items():
         for tok in tokenize(content):
             if not isinstance(tok, Command):
                 continue

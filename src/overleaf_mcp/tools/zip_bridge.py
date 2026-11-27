@@ -5,13 +5,18 @@ from pathlib import Path
 from typing import Any
 
 from overleaf_mcp.tools.sync_files import (
+    MAX_ARCHIVE_BYTES,
     IgnoreRules,
     SyncError,
+    atomic_output,
     atomic_write,
+    ensure_local_directory,
     local_file,
     local_snapshot,
     local_target,
     namespace_conflicts,
+    read_regular,
+    workspace_file,
     zip_snapshot,
 )
 from overleaf_mcp.types import ToolResult, fail, ok
@@ -27,7 +32,8 @@ def import_overleaf_zip(
     root = project_root.resolve()
     try:
         rules = IgnoreRules(root, cookie_path)
-        archive = zip_snapshot(zip_path.read_bytes(), rules)
+        zip_root = root if zip_path.is_relative_to(root) else None
+        archive = zip_snapshot(read_regular(zip_path, root=zip_root, limit=MAX_ARCHIVE_BYTES), rules)
         local = local_snapshot(root, rules)
         conflicts = namespace_conflicts(local, archive)
         if not overwrite:
@@ -43,7 +49,7 @@ def import_overleaf_zip(
 
         for path, kind in archive.layout.items():
             if kind == "directory" and path not in local.layout:
-                local_target(root, f"{path}/placeholder", create_parents=True)
+                ensure_local_directory(root, path)
 
         count = 0
         for path, file in archive.files.items():
@@ -56,9 +62,9 @@ def import_overleaf_zip(
                 if current != baseline or IgnoreRules(root, cookie_path).fingerprint != rules.fingerprint:
                     raise SyncError(f"local ZIP import destination changed: {path}")
 
-            target = local_target(root, path, create_parents=True)
+            target = local_target(root, path)
             check()
-            atomic_write(target, file.content, check=check, create_only=baseline is None)
+            atomic_write(target, file.content, root=root, check=check, create_only=baseline is None)
             count += 1
         return ok({"files_extracted": count})
     except (OSError, SyncError) as err:
@@ -71,21 +77,15 @@ def export_overleaf_zip(
     root = project_root.resolve()
     entries = 0
     try:
+        output = workspace_file(root, out_path, cookie_path)
         rules = IgnoreRules(root, cookie_path)
-        output = out_path.resolve()
-        if (
-            (output.is_relative_to(root) and rules.protected(output.relative_to(root).as_posix()))
-            or (cookie_path and output == Path(cookie_path).resolve())
-            or out_path.is_symlink()
-            or (out_path.exists() and out_path.stat().st_nlink != 1)
-        ):
-            return fail("refusing to export ZIP over a protected or linked path")
-        snapshot = local_snapshot(root, rules)
-        with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for path, file in snapshot.files.items():
-                if root / path != output:
-                    zf.writestr(path, file.content)
+        snapshot = local_snapshot(root, rules, excluding={output.relative_to(root).as_posix()})
+        with atomic_output(output, root=root) as stream:
+            with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+                for path, file in snapshot.files.items():
+                    archive.writestr(path, file.content)
                     entries += 1
-        return ok({"bytes": out_path.stat().st_size, "entries": entries})
-    except (OSError, SyncError) as err:
+            size = stream.tell()
+        return ok({"bytes": size, "entries": entries})
+    except (OSError, SyncError, ValueError) as err:
         return fail(f"export failed: {err}")

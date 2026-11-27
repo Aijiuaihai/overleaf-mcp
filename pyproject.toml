@@ -32,7 +32,6 @@ dependencies = [
     "pathspec>=0.12",
     "mcp>=1.0.0",
     "pydantic>=2.6",
-    "python-socketio[asyncio-client]>=5.11",
     "requests>=2.31",
     "websockets>=16.0",
 ]

@@ -43,7 +43,7 @@ def test_export_creates_zip(tmp_path: Path):
     (root / "main.tex").write_text("hi")
     (root / "chapters").mkdir()
     (root / "chapters" / "intro.tex").write_text("intro")
-    out = tmp_path / "out.zip"
+    out = root / "out.zip"
     r = export_overleaf_zip(root, out)
     assert r.ok is True
     assert out.exists()
@@ -63,7 +63,7 @@ def test_export_excludes_git_build_and_venv(tmp_path: Path):
     (root / ".build" / "main.aux").write_text("x")
     (root / ".venv").mkdir()
     (root / ".venv" / "x").write_text("x")
-    out = tmp_path / "out.zip"
+    out = root / "out.zip"
     r = export_overleaf_zip(root, out)
     assert r.ok is True
     with zipfile.ZipFile(out) as zf:
@@ -137,3 +137,60 @@ def test_zip_export_refuses_to_overwrite_configured_cookie(tmp_path):
     cookie.write_bytes(b"synthetic cookie")
     assert not export_overleaf_zip(root, cookie, str(cookie)).ok
     assert cookie.read_bytes() == b"synthetic cookie"
+
+
+def test_export_rejects_outside_paths_and_symlinked_parents(tmp_path):
+    root = tmp_path / "paper"
+    root.mkdir()
+    destination = tmp_path / "outside.zip"
+    destination.write_bytes(b"outside file")
+    (root / "link").symlink_to(tmp_path, target_is_directory=True)
+    assert not export_overleaf_zip(root, destination).ok
+    assert not export_overleaf_zip(root, Path("../outside.zip")).ok
+    assert not export_overleaf_zip(root, Path("link/outside.zip")).ok
+    assert destination.read_bytes() == b"outside file"
+
+
+def test_export_atomic_commit_never_follows_swapped_output_symlink(tmp_path, monkeypatch):
+    from overleaf_mcp.tools import zip_bridge
+
+    root = tmp_path / "paper"
+    root.mkdir()
+    (root / "main.tex").write_bytes(b"tex")
+    outside = tmp_path / "outside.zip"
+    outside.write_bytes(b"preserve")
+    target = root / "export.zip"
+    target.write_bytes(b"old export")
+    original = zipfile.ZipFile
+
+    def swap_output(*args, **kwargs):
+        target.unlink()
+        target.symlink_to(outside)
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(zip_bridge.zipfile, "ZipFile", swap_output)
+        result = export_overleaf_zip(root, target)
+    assert not result.ok and "changed" in result.error
+    assert outside.read_bytes() == b"preserve"
+    assert not list(root.glob(".overleaf-tmp-*"))
+
+
+def test_import_checks_full_expanded_size_before_opening_any_member(tmp_path, monkeypatch):
+    from overleaf_mcp.tools import sync_files
+
+    root = tmp_path / "paper"
+    root.mkdir()
+    source = tmp_path / "incoming.zip"
+    with zipfile.ZipFile(source, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("short.tex", b"abc")
+        archive.writestr("large.tex", b"a" * 100)
+    monkeypatch.setattr(sync_files, "MAX_PROJECT_BYTES", 32)
+    monkeypatch.setattr(zipfile.ZipFile, "open", lambda *a, **k: _unexpected_decompression())
+    result = import_overleaf_zip(root, source)
+    assert not result.ok and "expanded size limit" in result.error
+    assert list(root.iterdir()) == []
+
+
+def _unexpected_decompression():
+    raise AssertionError("ZIP entry opened before validating the total size")

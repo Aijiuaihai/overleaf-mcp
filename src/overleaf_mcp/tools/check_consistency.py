@@ -5,7 +5,7 @@ from pathlib import Path
 
 from overleaf_mcp.checks.findings import Finding
 from overleaf_mcp.parse import Command, tokenize
-from overleaf_mcp.tools.files import list_tex_files
+from overleaf_mcp.tools.files import list_tex_files, read_tex_file
 from overleaf_mcp.types import ToolResult, ok
 
 _SECTION_CMDS = {"section", "subsection", "subsubsection", "chapter"}
@@ -25,8 +25,8 @@ def _classify_case(title: str) -> str:
     return "mixed"
 
 
-def check_consistency(project_root: Path) -> ToolResult[list[dict]]:
-    list_r = list_tex_files(project_root)
+def check_consistency(project_root: Path, cookie_path: str | None = None) -> ToolResult[list[dict]]:
+    list_r = list_tex_files(project_root, cookie_path)
     if not list_r.ok:
         return list_r
 
@@ -34,7 +34,10 @@ def check_consistency(project_root: Path) -> ToolResult[list[dict]]:
     headings: list[dict] = []
 
     for rel in [f for f in list_r.data if f.endswith(".tex")]:
-        content = (project_root / rel).read_text(encoding="utf-8")
+        read = read_tex_file(project_root, rel, cookie_path)
+        if not read.ok:
+            return read
+        content = read.data["content"]
         for tok in tokenize(content):
             if isinstance(tok, Command) and tok.name in _SECTION_CMDS and tok.arg:
                 headings.append(
