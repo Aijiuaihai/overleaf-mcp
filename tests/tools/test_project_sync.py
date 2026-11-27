@@ -4,6 +4,7 @@ import os
 import pickle
 import zipfile
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -919,3 +920,116 @@ def test_grouped_history_accounts_for_observed_prefix_but_rejects_unexplained_pa
     assert validate(history(expected), known, "target.tex", entity, entity)
     assert not validate(history(expected | {"outside.tex"}), known, "target.tex", entity, entity)
     assert not validate(history(expected, head=6), known, "target.tex", entity, entity)
+
+
+@pytest.mark.parametrize("path", ["new.tex", "nested/new.tex"])
+def test_history_advance_before_write_can_fall_back_and_continue(project, monkeypatch, path):
+    remote = project.remote
+    remote.enable_fast(monkeypatch)
+    project.write(path, b"new")
+    approval = project.run("push").data["plan_id"]
+    calls = 0
+
+    def delayed_history():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            head = remote.history_updates[-1].end
+            remote.history_updates.append(olsync.HistoryUpdate(
+                head, head + 1, "editor", frozenset({"previously-reverted.tex"}), (),
+            ))
+
+    remote.before_history = delayed_history
+    result = project.request("push", dry_run=False, expected_plan_id=approval)
+    assert result.ok, result
+    assert result.data["verification_mode"] == "zip_fallback"
+    assert result.data["consistent"]
+    assert remote.files[path] == b"new"
+
+
+@pytest.mark.parametrize("signal", ["history", "websocket"])
+def test_ambiguous_upload_signal_uses_zip_and_continues_with_next_file(project, monkeypatch, signal):
+    remote = project.remote
+    remote.enable_fast(monkeypatch)
+    remote.kinds["a.tex"] = "file"
+    remote.files["a.tex"] = b"original binary"
+    assert project.run("pull").ok
+    project.write("a.tex", "😀".encode())
+    project.write("b.tex", b"second upload")
+    approval = project.run("push").data["plan_id"]
+
+    def ambiguous_signal(path):
+        if path == "a.tex" and signal == "history":
+            last = remote.history_updates[-1]
+            remote.history_updates[-1] = replace(last, paths=frozenset({path}))
+        if path == "a.tex" and signal == "websocket":
+            # A delayed repeat of our own event is ambiguous at this point.
+            remote.events.append(remote.events[-1])
+        return True, ""
+
+    remote.after_upload = ambiguous_signal
+    result = project.request("push", dry_run=False, expected_plan_id=approval)
+    assert result.ok, result
+    assert result.data["verification_mode"] == "zip_fallback"
+    reason = "History update" if signal == "history" else "WebSocket event"
+    assert reason in result.data["verification_fallback"]
+    assert [entry["path"] for entry in result.data["completed"]] == ["a.tex", "b.tex"]
+    assert remote.writes == [("upload", "a.tex"), ("upload", "b.tex")]
+    assert result.data["consistent"]
+
+
+@pytest.mark.parametrize("tree_change", [None, "missing", "replaced"])
+def test_nested_push_checks_fresh_server_tree_after_mkdir(project, monkeypatch, tree_change):
+    remote = project.remote
+    remote.enable_fast(monkeypatch)
+    leaf = "new/deeper"
+    path = leaf + "/main.tex"
+    project.write(path, b"nested source")
+    approval = project.run("push").data["plan_id"]
+    tree_queries = []
+
+    def query_tree(session, project_id):
+        tree_queries.append(list(remote.writes))
+        return remote.tree(session, project_id)
+
+    def create(session, project_id, csrf, parent_id, name):
+        result = remote.create(session, project_id, csrf, parent_id, name)
+        if result.ok and name == "deeper":
+            if tree_change == "missing":
+                del remote.folders[leaf]
+            elif tree_change == "replaced":
+                remote.folders[leaf] = "a" * 24
+        return result
+
+    monkeypatch.setattr(olsync, "_fetch_project_tree", query_tree)
+    monkeypatch.setattr(olsync, "_create_folder", create)
+    result = project.request("push", dry_run=False, expected_plan_id=approval)
+    created = [("mkdir", "new"), ("mkdir", leaf)]
+    if tree_change is None:
+        assert result.ok and result.data["verification_mode"] == "single_file", result
+        assert remote.writes == created + [("upload", path)]
+    else:
+        assert not result.ok and "remote target folder changed before upload" in result.error
+        assert remote.writes == created
+    assert tree_queries == [created]
+
+
+def test_zip_readback_checks_fresh_folders_even_with_live_socket(project, monkeypatch):
+    remote = project.remote
+    remote.enable_fast(monkeypatch)
+    remote.kinds["a.png"] = "file"
+    remote.before_read = lambda kind, _: "HTTP 302" if kind == "file" else None
+    project.write("a.png", b"image")
+    project.write("b.tex", b"later")
+    approval = project.run("push").data["plan_id"]
+
+    def add_empty_folder(path):
+        if path == "a.png":
+            remote.folders["external-empty"] = "a" * 24
+        return True, ""
+
+    remote.after_upload = add_empty_folder
+    result = project.request("push", dry_run=False, expected_plan_id=approval)
+    assert not result.ok and "remote folders changed" in result.error
+    assert [item["path"] for item in result.data["completed"]] == ["a.png"]
+    assert remote.writes == [("upload", "a.png")]

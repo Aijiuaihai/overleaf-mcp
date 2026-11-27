@@ -30,6 +30,8 @@ def import_overleaf_zip(
     overwrite: bool = False,
 ) -> ToolResult[dict[str, Any]]:
     root = project_root.resolve()
+    if not zip_path.is_absolute():
+        zip_path = root / zip_path
     try:
         rules = IgnoreRules(root, cookie_path)
         zip_root = root if zip_path.is_relative_to(root) else None

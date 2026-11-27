@@ -151,8 +151,8 @@ class RemoteProject:
     def snapshot(self) -> Snapshot:
         return zip_snapshot(_data(olsync.download_project(self.session, self.project_id)), self.rules)
 
-    def folders(self) -> dict[str, str]:
-        if self.socket is not None:
+    def folders(self, *, refresh: bool = False) -> dict[str, str]:
+        if self.socket is not None and not refresh:
             return self.socket_folders.copy()
         tree = _data(olsync._fetch_project_tree(self.session, self.project_id))
         return self._tree(tree)[0]
@@ -240,7 +240,7 @@ class RemoteProject:
                 expected_folders[child] = folder_id
                 created = True
             parent = child
-        if created and self.folders() != expected_folders:
+        if created and self.folders(refresh=True) != expected_folders:
             raise SyncError("remote target folder changed before upload")
         return folders[parent]
 
@@ -457,7 +457,6 @@ def _expected_history(
 class PushReadback:
     file: ProjectFile | None
     snapshot: Snapshot | None
-    reason: str | None = None
 
     @property
     def mode(self) -> str:
@@ -492,33 +491,38 @@ class PushChecks:
     def use_zip(self, reason: str) -> None:
         self.mark_zip(reason)
         self.cursor = None
+        self.history_before = None
         self.remote.socket = None
 
-    def zip_guard(self, reason: str, *, conflict: bool = False) -> None:
-        self.use_zip(reason)
-        current = self.remote.snapshot()
+    def check_zip_and_folders(self, current: Snapshot) -> None:
         _same_remote(self.snapshot, current, self.data)
-        if conflict or self.remote.folders() != self.folders:
-            raise SyncError("remote project changed during sync; rerun sync status")
+        if self.remote.folders(refresh=True) != self.folders:
+            raise SyncError("remote folders changed during sync; rerun sync status")
 
-    def guard_signals(self) -> bool:
+    def zip_guard(self, reason: str) -> None:
+        self.use_zip(reason)
+        self.check_zip_and_folders(self.remote.snapshot())
+
+    def guard_signals(self, fallback_reason: str) -> None:
         try:
             history = self.remote.history()
-            if history.head != self.cursor or not self.remote.verify_events():
-                return False
-            self.history_before = history
-            return True
+            stable = history.head == self.cursor and self.remote.verify_events()
         except SyncError as err:
             self.zip_guard(f"could not check History or WebSocket before upload ({err})")
-            return True
+            return
+        if stable:
+            self.history_before = history
+        else:
+            self.zip_guard(fallback_reason)
 
     def before(self, path: str) -> tuple[str, olsync.Entity | None, int | None]:
         parent = "/".join(path_parts(path)[:-1])
         needs_folder = parent not in self.folders
-        if needs_folder and self.cursor is not None and not self.guard_signals():
-            self.zip_guard("unexpected remote version or project event before folder creation", conflict=True)
-        if self.cursor is None and needs_folder:
-            _same_remote(self.snapshot, self.remote.snapshot(), self.data)
+        if needs_folder:
+            if self.cursor is None:
+                _same_remote(self.snapshot, self.remote.snapshot(), self.data)
+            else:
+                self.guard_signals("unexpected remote version or project event before folder creation")
         folder_id = self.remote.ensure_parent(path, self.folders)
         if self.cursor is None:
             _same_remote(self.snapshot, self.remote.snapshot(), self.data)
@@ -527,7 +531,8 @@ class PushChecks:
         entity = self.remote.entities.get(path)
         planned = self.snapshot.files.get(path)
         if (entity is None) != (planned is None) or path in self.folders:
-            self.zip_guard("remote target changed type or path before upload", conflict=True)
+            self.zip_guard("remote target changed type or path before upload")
+            return folder_id, None, None
         version = None
         if entity is not None:
             try:
@@ -536,9 +541,9 @@ class PushChecks:
                 self.zip_guard("could not read the existing remote file before upload")
                 return folder_id, None, None
             if _digest(file) != _digest(planned):
-                self.zip_guard("single-file content changed before upload", conflict=True)
-        if not self.guard_signals():
-            self.zip_guard("unexpected remote version or project event before upload", conflict=True)
+                self.zip_guard("single-file content changed before upload")
+                return folder_id, None, None
+        self.guard_signals("unexpected remote version or project event before upload")
         return folder_id, entity, version
 
     def _after_history(self, path: str, old: olsync.Entity | None, entity: olsync.Entity) -> str | None:
@@ -548,10 +553,11 @@ class PushChecks:
                     time.sleep(delay)
                 history = self.remote.history()
                 if not self.remote.verify_events():
-                    return "remote project changed during sync"
+                    return "unexpected Overleaf WebSocket event after upload"
                 if history.head != self.cursor:
                     if _expected_history(history, self.history_before, path, old, entity):
                         self.cursor = history.head
+                        self.history_before = history
                         return None
                     return "unexpected Overleaf History update after upload"
         except SyncError as err:
@@ -582,17 +588,13 @@ class PushChecks:
         else:
             self.use_zip("upload metadata or single-file verification unavailable")
         current = self.remote.snapshot()
-        return PushReadback(current.files.get(path), current, reason)
+        return PushReadback(current.files.get(path), current)
 
-    def finish(self, path: str, content: ProjectFile, checked: Snapshot | None, reason: str | None) -> None:
+    def finish(self, path: str, content: ProjectFile, checked: Snapshot | None) -> None:
         self.snapshot.add(path, "file")
         self.snapshot.files[path] = content
         if checked is not None:
-            _same_remote(self.snapshot, checked, self.data)
-            if self.remote.folders() != self.folders:
-                raise SyncError("remote folders changed during sync; rerun sync status")
-        if reason and reason.startswith(("unexpected", "remote project changed")):
-            raise SyncError(f"{reason}; rerun sync status")
+            self.check_zip_and_folders(checked)
 
 
 def _apply(
@@ -669,7 +671,7 @@ def _apply(
                 completed["verification_mode"] = readback.mode
             data["completed"].append(completed)
             if direction == "push":
-                push.finish(path, content, readback.snapshot, readback.reason)
+                push.finish(path, content, readback.snapshot)
                 _check_local(root, path, planned_local)
 
         path = None

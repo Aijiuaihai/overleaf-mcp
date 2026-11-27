@@ -194,3 +194,30 @@ def test_import_checks_full_expanded_size_before_opening_any_member(tmp_path, mo
 
 def _unexpected_decompression():
     raise AssertionError("ZIP entry opened before validating the total size")
+
+
+def test_relative_import_uses_workspace_archive_before_working_directory(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(tmp_path)
+    for directory, content in ((project, "project archive"), (tmp_path, "working directory archive")):
+        with zipfile.ZipFile(directory / "backup.zip", "w") as archive:
+            archive.writestr("main.tex", content)
+
+    result = import_overleaf_zip(project, Path("backup.zip"))
+
+    assert result.ok, result
+    assert (project / "main.tex").read_text() == "project archive"
+
+
+def test_relative_import_rejects_archive_outside_workspace(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    with zipfile.ZipFile(tmp_path / "backup.zip", "w") as archive:
+        archive.writestr("main.tex", "outside archive")
+
+    result = import_overleaf_zip(project, Path("../backup.zip"))
+
+    assert not result.ok
+    assert not (project / "main.tex").exists()

@@ -15,6 +15,9 @@ All notable changes to this project are documented here. This project adheres to
   the planning ZIP, and fall back when single-file verification is unavailable.
 - Persist the confirmed History version and surface ZIP fallback and CRLF
   normalization in sync results.
+- Continue after ambiguous History or editor events when a fresh ZIP and
+  server tree agree. Refresh the server tree after creating directories.
+- Resolve relative ZIP import paths from the project root.
 - Add opt-in live regression coverage for a separately identified Cloud test project.
 - Protect credentials and project metadata in local tools, and confine ZIP
   output to the workspace with atomic writes and bounded archive reads.

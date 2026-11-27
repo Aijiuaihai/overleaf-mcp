@@ -66,11 +66,11 @@ codex mcp list
 
 `sync_pull`、`sync_push` 和 `sync_project` 接受 `paths`，例如 `["chapters/method.tex"]`。预览和执行须使用相同路径。默认对整个项目规划，发现任一受管文件冲突就停止整个计划。指定路径的操作仍检查该路径和其祖先目录。
 
-同步支持 `.tex`、`.bib`、`.sty`、`.cls`、图像和 PDF 等资源。确认执行时先读取一次源码 ZIP 来复核计划。快路径在同一条 Socket.IO 连接上保留文件树，结合 History 和实时变更事件检查远端状态。已有文件在上传前单独读取并核对 SHA-256。上传后按 Overleaf 回执的实体类型读取文本或二进制字节，因此正常情况下无需再下载整包。独立的 dry-run 另需一次规划读取。
+同步支持 `.tex`、`.bib`、`.sty`、`.cls`、图像和 PDF 等资源。确认执行时先读取一次源码 ZIP 来复核计划。快路径在同一条 Socket.IO 连接上保留文件树，结合 History 和实时变更事件检查远端状态。已有文件在上传前单独读取并核对 SHA-256。上传后按 Overleaf 回执的实体类型读取文本或二进制字节，因此正常情况下无需再下载整包。独立的 dry-run 另需一次规划读取。新建目录后会额外查一次服务端目录树，再上传到已确认的目录。
 
 推送结果和每个已完成的文件会返回 `verification_mode`（`single_file` 或 `zip_fallback`）。触发 ZIP 兜底时，`verification_fallback` 说明原因。单文件读取失败或返回非 200 时会用 ZIP 复核。History 或编辑器连接持续不可用时，可以降级为逐文件的写前、写后整包校验。
 
-确认过的 History 版本会保存为 `remote_to_v`。旧状态文件仍可读取。返回的 History 窗口无法覆盖已保存版本时，本次规划 ZIP 会建立新的起点。History 进度和实时事件无法解释当前变化时，工具先用 ZIP 查明远端现状，并阻止计划继续覆盖已发生变化的内容。
+确认过的 History 版本会保存为 `remote_to_v`。旧状态文件仍可读取。返回的 History 窗口无法覆盖已保存版本时，本次规划 ZIP 会建立新的起点。History 进度或实时事件无法解释时，工具会下载 ZIP 并重新读取目录树。文件哈希和目录均与预期一致时继续执行，发现差异时停止。
 
 `olsync_list_projects` 可列出可访问的项目名、ID 和权限，`olsync_login_instructions` 提供登录指引。兼容工具 `olsync_pull` 和 `olsync_push` 使用相同的计划确认规则。
 
