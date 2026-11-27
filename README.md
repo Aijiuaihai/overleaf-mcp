@@ -1,14 +1,24 @@
 # Overleaf MCP
 
-用于本地编辑、检查和同步 LaTeX 工程的 MCP 服务。Codex 或其他支持 stdio 的 MCP 客户端可以在本地处理论文，再把变更写回同一个 Overleaf Cloud 项目。免费账户可使用网页会话按固定 ID 更新现有项目，沿用该项目的分享链接和协作关系。
+English | [简体中文](README.zh-CN.md)
 
-本 fork 在上游的 LaTeX 检查、格式化和编译工具之上，增加了多级目录同步、SHA-256 三方比较、冲突阻断、上传回读和失败重试。
+An MCP server for editing, checking, compiling, and synchronizing LaTeX projects locally with Overleaf. Connect Codex, Claude Code, or any stdio MCP client to work on your paper locally and push changes back to the same Overleaf Cloud project — no Overleaf Premium plan required.
 
-## 快速开始
+Built on top of [ghostiee-11/overleaf-mcp](https://github.com/ghostiee-11/overleaf-mcp), this fork adds nested-folder sync, SHA-256 three-way comparison, reviewed-plan confirmation, conflict blocking, single-file read-back verification with automatic ZIP fallback, and hardened local file protections.
 
-需要 Python 3.11+、`uv` 和有权访问目标项目的 Overleaf 账户。推送需要该项目的编辑权限。下面的命令适用于 macOS 和 Linux。
+## Highlights
 
-### 1. 安装并登录
+- **Free-Tier Overleaf Cloud Sync**: Updates an existing project in place via its 24-character Project ID, preserving share links and collaborators.
+- **Safe Two-Step Writes**: Every writable sync tool defaults to `dry_run=true` and returns a `plan_id` bound to workspace paths, file hashes, directory IDs, and ignore/include rules. Execution stops if anything drifts before writing.
+- **Low-Traffic Single-File Verification**: Reuses one editor Socket.IO connection for the project tree and document reads (`joinDoc`), uses single-file HTTP reads for binary assets, tracks History/events for drift, and automatically falls back to ZIP verification when needed.
+- **Conflict & Deletion Safety**: Detects three-way conflicts and empty-directory collisions, holds single-sided deletions instead of silently deleting files, and supports explicit per-file conflict resolution.
+- **Full Local LaTeX Toolkit**: Includes 7 pure-Python static checks, `latexindent` formatting, `chktex` linting, `latexmk` compilation (`pdflatex` / `xelatex` / `lualatex`), structured log parsing, Overleaf Premium Git sync, and manual ZIP import/export.
+
+## Quick Start
+
+Requires Python 3.11+, [`uv`](https://docs.astral.sh/uv/), and an Overleaf account with access to the target project (edit access is required to push). Commands below are for macOS and Linux.
+
+### 1. Install and Sign In
 
 ```bash
 git clone https://github.com/Aijiuaihai/overleaf-mcp.git
@@ -23,11 +33,13 @@ mkdir -p "$paper_dir"
 chmod 600 "$auth_dir/.olauth"
 ```
 
-`ols login` 打开交互式登录窗口并把会话写入 `.olauth`。已有有效会话文件时，可以用 `uv sync --locked` 安装服务，然后配置该文件的路径。请将会话文件放在论文工作区之外。
+`ols login` opens an interactive browser window and saves your session to `.olauth`. Keep the session file outside your paper workspace. If you already have a valid `.olauth` file, install without the login extra using `uv sync --locked`.
 
-### 2. 接入 Codex
+### 2. Connect to an MCP Client
 
-从 Overleaf 编辑器 URL `https://www.overleaf.com/project/<id>` 复制 24 位 Project ID。保留下方命令中的引号，并替换示例 ID。首次拉取可使用空工作区。
+Copy the 24-character Project ID from your Overleaf editor URL (`https://www.overleaf.com/project/<id>`). An empty local directory works for the initial pull.
+
+**Codex CLI:**
 
 ```bash
 project_id=0123456789abcdef01234567
@@ -41,52 +53,47 @@ codex mcp add overleaf \
 codex mcp list
 ```
 
-在其他 stdio MCP 客户端中，将 `command` 指向同一个本地可执行文件，并设置相同的环境变量。
+For other stdio MCP clients (such as Claude Code or Cursor), point `command` to `$repo_dir/.venv/bin/overleaf-latex-mcp` with the same environment variables.
 
-### 3. 预览、编辑与同步
+### 3. Preview, Edit, and Sync
 
-1. 调用 `sync_pull()` 预览首次拉取，记录返回的 `plan_id`。
-2. 确认计划后，调用同一个工具，传入 `dry_run=false` 和 `expected_plan_id=<刚才的 plan_id>`。
-3. 在本地修改论文、参考文献和图表资源。用 `sync_diff` 查看差异，再按相同方式预览并执行 `sync_push`。
-4. 两边都有可同步的改动时，预览并执行 `sync_project`。最后调用 `sync_verify`。
+1. Preview the initial download with `sync_pull()` and note the returned `plan_id`.
+2. Apply it with `sync_pull(dry_run=false, expected_plan_id="<plan_id>")`.
+3. Edit `.tex`, `.bib`, and figure files locally, inspect changes with `sync_diff()`, then preview and apply `sync_push`.
+4. When both sides have non-conflicting changes, preview and apply `sync_project`, then confirm with `sync_verify()`.
 
-## Overleaf 同步工具
+## Overleaf Cloud Sync Tools
 
-| 工具 | 功能 |
+| Tool | Purpose |
 | --- | --- |
-| `sync_status` | 查看 Base、Local、Remote 三方哈希、同步方向、冲突和目录。 |
-| `sync_diff(path=None)` | 查看 Remote → Local 的文本差异。可指定一个相对路径，二进制文件通过哈希比较。 |
-| `sync_pull` | 拉取远端新增或修改的文件。 |
-| `sync_push` | 上传本地新增或修改的文件，按需创建多级目录，写前复查并在上传后回读。 |
-| `sync_project` | 同一次执行中应用两个方向上互不冲突的改动。 |
-| `sync_resolve_conflict` | 处理单个冲突文件。传入 `path`、`keep="local"` 或 `"remote"`，以及 `expected_local_sha256` 和 `expected_remote_sha256`。 |
-| `sync_verify` | 比较两边受管文件的 SHA-256，检查远端空目录与本地文件的路径冲突。目录查询失败时，`consistent` 为 `null`。 |
+| `sync_status` | Show Base, Local, and Remote SHA-256 states, sync directions, conflicts, and remote directories. |
+| `sync_diff(path=None)` | Show unified Remote → Local text diffs (optional single relative path) and binary hash differences. |
+| `sync_pull` | Pull new or updated remote files into the local workspace. |
+| `sync_push` | Upload new or updated local files, create nested folders as needed, verify before writing, and read back after upload. |
+| `sync_project` | Apply non-conflicting pulls and pushes in a single confirmed run. |
+| `sync_resolve_conflict` | Resolve one conflicted file with `path`, `keep="local" \| "remote"`, `expected_local_sha256`, and `expected_remote_sha256`. |
+| `sync_verify` | Compare managed file SHA-256 hashes and detect empty-directory/file path collisions. |
+| `olsync_list_projects` | List accessible Overleaf projects (name, ID, and access level). |
+| `olsync_login_instructions` | Return manual interactive steps for `ols login`. |
 
-四个可写的网页同步工具默认 `dry_run=true`。实际执行需要同一工具的 `plan_id`。预览绑定工作区、Project ID、路径、文件哈希、目录标识和规则文件。复查发现计划漂移时会停止写入，需要重新预览和确认。
+Legacy aliases `olsync_pull` and `olsync_push` remain available and enforce the same reviewed-plan confirmation rules.
 
-`sync_pull`、`sync_push` 和 `sync_project` 接受 `paths`，例如 `["chapters/method.tex"]`。预览和执行须使用相同路径。默认对整个项目规划，发现任一受管文件冲突就停止整个计划。指定路径的操作仍检查该路径和其祖先目录。
+### Sync Behavior & Safety
 
-同步支持 `.tex`、`.bib`、`.sty`、`.cls`、图像和 PDF 等资源。确认执行时先读取一次源码 ZIP 来复核计划。快路径在同一条 Socket.IO 连接上保留文件树，结合 History 和实时变更事件检查远端状态。已有文件在上传前单独读取并核对 SHA-256。上传后按 Overleaf 回执的实体类型读取文本或二进制字节，因此正常情况下无需再下载整包。独立的 dry-run 另需一次规划读取。新建目录后会额外查一次服务端目录树，再上传到已确认的目录。
+- **Scoped Sync**: `sync_pull`, `sync_push`, and `sync_project` accept `paths` (e.g. `["chapters/method.tex"]`). Preview and execution must pass the same `paths`. Unscoped runs block if any managed file conflicts; scoped runs still check target paths and ancestor directories.
+- **Verification Modes**: Confirmed pushes take one planning ZIP, then verify uploads via single-file read-back (`verification_mode: "single_file"`) using Overleaf's returned `entity_type` (`doc` via Socket.IO `joinDoc`, `file` via HTTP). If single-file reads, History, or editor events are unavailable or ambiguous, the tool automatically falls back to ZIP and fresh directory-tree verification (`verification_mode: "zip_fallback"` with `verification_fallback`).
+- **Conflicts, Deletions & Retries**:
+  - Verified base hashes and the last confirmed History version (`remote_to_v`) are stored in `.overleaf-sync/state.json`.
+  - Two-sided edits (or first-sync files with differing content) block sync until resolved via `sync_resolve_conflict`.
+  - Single-sided deletions are held (`held_deletions`) for manual handling rather than silently deleted.
+  - On partial failure, check `completed` and `stopped_at`, then generate a new plan; already matching files are skipped.
+  - Overleaf normalizes CRLF to LF in editable documents. If read-back detects a CRLF-only mismatch, the tool reports `crlf_normalized` and preserves your local bytes so you can convert to LF and retry.
+  - ZIP downloads automatically retry transient errors and HTTP 429 within a short backoff budget, and report `Retry-After` guidance when rate-limited.
+  - Note: Overleaf's web upload endpoint does not provide atomic version preconditions, so a narrow concurrent-overwrite window remains between the final pre-write check and the upload. Sync relies on Overleaf's internal web editor endpoints, which may change without notice.
 
-推送结果和每个已完成的文件会返回 `verification_mode`（`single_file` 或 `zip_fallback`）。触发 ZIP 兜底时，`verification_fallback` 说明原因。单文件读取失败或返回非 200 时会用 ZIP 复核。History 或编辑器连接持续不可用时，可以降级为逐文件的写前、写后整包校验。
+## Ignore & Include Rules
 
-确认过的 History 版本会保存为 `remote_to_v`。旧状态文件仍可读取。返回的 History 窗口无法覆盖已保存版本时，本次规划 ZIP 会建立新的起点。History 进度或实时事件无法解释时，工具会下载 ZIP 并重新读取目录树。文件哈希和目录均与预期一致时继续执行，发现差异时停止。
-
-`olsync_list_projects` 可列出可访问的项目名、ID 和权限，`olsync_login_instructions` 提供登录指引。兼容工具 `olsync_pull` 和 `olsync_push` 使用相同的计划确认规则。
-
-## 冲突与重试
-
-- 首次实际同步绑定固定 Project ID，并在 `.overleaf-sync/state.json` 记录经过验证的基准哈希。两边独立修改同一个文件时，返回冲突路径、三方哈希和可用的文本差异。首次同步遇到同名但内容不同的文件也会暂停。
-- 要确认某一版本，先查看 `sync_diff`，再用两边的当前 SHA-256 预览 `sync_resolve_conflict`。若已手工合并到本地，选择 `keep="local"`，以当前本地合并稿的哈希进行确认。第三方在确认期间修改文件时会触发重新审阅。
-- 部分上传失败时，根据 `completed` 和 `stopped_at` 核对进度，再生成新的计划。已一致的文件会跳过。单边删除继续挂起，由用户处理。
-- 拉取结果中的 `completed` 记录已落盘并更新 Base 的文件。拉取后二次检查发现远端又有修改时，`post_pull_verification` 返回 `remote_changed`。校验请求失败时返回 `unavailable`，`consistent` 为 `null`，并附 `verification_error`。
-- Overleaf 会把可编辑文档的 CRLF 转成 LF。检测到仅有这种换行差异时，工具会报告 `crlf_normalized`，并保留本地原字节与上次基准。将本地文件改为 LF 后重新预览同步。
-- 网页上传缺少原子版本前置条件。最后一次复查与上传之间仍存在并发覆盖窗口。
-- ZIP 下载遇到 HTTP 429 或短暂传输中断时最多重试两次，退避等待累计最多 10 秒。服务端要求等待更久时，工具会返回 `Retry-After` 所示的时长。上传或创建目录遇到 429 时也会报告建议等待时间，之后可以复查状态并生成新计划。
-
-## 同步排除与新增文件纳入规则
-
-在工作区根目录创建 `.overleafignore`，按 Git 风格排除路径。例如：
+Create `.overleafignore` in the workspace root using `.gitignore` syntax to exclude files from sync:
 
 ```gitignore
 /notes/
@@ -94,9 +101,9 @@ codex mcp list
 *.bak
 ```
 
-会话、常见凭据、Git 元数据和同步状态始终排除。默认规则也排除常见编译产物、临时文件和本地辅助文档。PDF 默认可作为论文素材，`/main.pdf` 这类本地输出可单独排除。
+Session files, common credentials, Git metadata, and `.overleaf-sync/` are always protected. Common LaTeX build artifacts, temporary files, and local helper docs are excluded by default. PDFs are allowed as paper assets unless excluded (such as `/main.pdf`).
 
-需要限制网页同步纳入的新文件时，创建 `.overleafinclude`。正向模式纳入本地新增文件，`!` 模式撤销纳入。空文件表示暂停纳入全部本地新增文件。已存在于远端或 Base 的受管文件仍可同步，硬性保护和 `.overleafignore` 优先生效。未纳入的本地新增文件在 `unlisted_local_files` 中列出。
+To restrict which **new** local files can be uploaded by web sync, add `.overleafinclude`:
 
 ```gitignore
 /chapters/
@@ -105,71 +112,35 @@ codex mcp list
 !/chapters/drafts/
 ```
 
-## 本地 LaTeX 工具与其他模式
+Positive patterns allow new local files; `!` patterns revoke inclusion; an empty `.overleafinclude` pauses adding any new local files. Existing remote or Base-tracked files continue to sync normally, and hard protections plus `.overleafignore` always take precedence. Excluded new local files appear in `unlisted_local_files`.
 
-| 场景 | 工具 |
+## Local LaTeX Tools & Other Modes
+
+| Category | Tools |
 | --- | --- |
-| 项目结构与文件编辑 | `get_project_structure`、`list_tex_files`、`read_tex_file`、`write_tex_file` |
-| 静态检查 | `check_math`、`check_figures`、`check_table`、`suggest_table_fix`、`check_packages`、`check_consistency`、`find_unused_labels_and_refs` |
-| 格式化 | `format_file`、`format_snippet`、`check_formatting`，需要 `latexindent` |
-| Lint 与本地编译 | `lint_file` 需要 `chktex`，`compile` 需要 `latexmk`，`explain_log` 将 LaTeX 日志解析成结构化结果 |
-| Overleaf Premium Git | `pull_from_overleaf`、`push_to_overleaf`、`overleaf_status` |
-| 手动 ZIP 导入与导出 | `import_overleaf_zip`、`export_overleaf_zip` |
+| Structure & File I/O | `get_project_structure`, `list_tex_files`, `read_tex_file`, `write_tex_file` |
+| Static Checks | `check_math`, `check_figures`, `check_table`, `suggest_table_fix`, `check_packages`, `check_consistency`, `find_unused_labels_and_refs` |
+| Formatting | `format_file`, `format_snippet`, `check_formatting` (requires `latexindent`) |
+| Linting & Compilation | `lint_file` (requires `chktex`), `compile` (requires `latexmk`), `explain_log` |
+| Overleaf Premium Git | `pull_from_overleaf`, `push_to_overleaf`, `overleaf_status` |
+| Manual ZIP Bridge | `import_overleaf_zip`, `export_overleaf_zip` |
+| Environment Check | `detect_capabilities` |
 
-可用 `detect_capabilities` 检查本机的 LaTeX 工具。只配置本地工作区也可以使用文件工具和静态检查。本地文件工具拒绝访问会话凭据、Git 元数据、同步状态和指向其他文件的链接。
+- **Workspace-Only Mode**: File tools and all 7 static checks work with just `OVERLEAF_PROJECT_ROOT` configured. Local file tools block access to credentials, Git metadata, sync state, and symlinks/hardlinks.
+- **Compilation**: `compile(path, engine="pdflatex")` supports `pdflatex`, `xelatex`, and `lualatex`, outputs PDFs to `.build/`, and invokes `latexmk` with `-norc -no-shell-escape`. Formatter logs are isolated in temporary directories, and tool timeouts return structured errors.
+- **Manual ZIP Bridge**: Paths are resolved relative to the workspace (rejecting `../` traversal), protected files are skipped, and overwriting differing local files requires `overwrite=true`. Exports write atomically inside the workspace. Archives are bounded (128 MiB compressed, 20,000 entries, 64 MiB per file, 256 MiB expanded total).
+- **Premium Git**: Verifies both fetch and push URLs against `OVERLEAF_GIT_URL`, preserves your configured Git author identity, stages only eligible files, retries pending unpushed commits, and supports `overleaf_status(refresh=true)` with Unicode rename reporting (`renamed_files`).
 
-`compile(path, engine="pdflatex")` 也接受 `xelatex` 和 `lualatex`，PDF 输出到 `.build/`。编译以 `-norc` 和 `-no-shell-escape` 调用 latexmk，对输入的 TeX 及其依赖仍应按受信任项目处理。格式化日志保存在临时目录，编译、格式化和检查超时时返回结构化错误。
+## Environment Variables
 
-手动 ZIP 导入和导出使用工作区内的路径，导入会跳过受保护路径。覆盖本地已有的不同内容需要显式传入 `overwrite=true`。ZIP 导入和 Cloud 下载接受最多 128 MiB 的压缩包。ZIP 解析接受最多 20,000 个条目，受管文件解压后每个最多 64 MiB，合计最多 256 MiB。导出使用临时文件和原子替换。
-
-Premium Git 会核对上游的 fetch 和 push URL，使用现有 Git 作者配置，再暂存合格文件。已提交但未推送的改动可以重试。可调用 `overleaf_status(refresh=true)` 查询实时上游状态，重命名会在 `renamed_files` 中返回原路径和新路径。
-
-### 环境变量
-
-| 变量 | 用途 |
+| Variable | Description |
 | --- | --- |
-| `OVERLEAF_PROJECT_ROOT` | 必填，已存在的本地工作区绝对路径。 |
-| `OVERLEAF_PROJECT_ID` | `sync_*` 所需的 Overleaf Project ID。 |
-| `OVERLEAF_OLS_COOKIE` | 会话文件路径。默认读取工作区中的 `.olauth`。 |
-| `OVERLEAF_PROJECT_NAME` | 旧版 `olsync_pull` / `olsync_push` 的名称回退配置。同名项目会导致停止。 |
-| `OVERLEAF_GIT_URL` / `OVERLEAF_GIT_TOKEN` | 同时配置时启用 Premium Git 工具。 |
+| `OVERLEAF_PROJECT_ROOT` | **Required.** Absolute path to an existing local workspace directory. |
+| `OVERLEAF_PROJECT_ID` | 24-character Overleaf Project ID required by `sync_*` tools. |
+| `OVERLEAF_OLS_COOKIE` | Path to the `.olauth` session file (defaults to `<root>/.olauth`). |
+| `OVERLEAF_PROJECT_NAME` | Legacy project-name fallback for `olsync_pull` / `olsync_push` (stops if ambiguous). |
+| `OVERLEAF_GIT_URL` / `OVERLEAF_GIT_TOKEN` | Enable Overleaf Premium Git tools when both are set. |
 
-## Overleaf Cloud 真机验收
+## Upstream & License
 
-在独立测试项目中完成了以下验收。远端改动通过单独的已认证编辑器会话提交。
-
-| 场景 | 实测结果 |
-| --- | --- |
-| 下载、嵌套上传与回读 | 下载 `main.tex`，创建三层目录，上传嵌套的 `.tex` 和 `.png`。重新下载 ZIP 后核对 SHA-256，更新已有文档后再次通过 `sync_verify`。 |
-| 增量与双向同步 | 无改动重跑上传 0 个文件。双向预览保持两边原样，执行时完成一次拉取和一次上传。 |
-| 单文件回读 | 一次确认执行上传两个文档和一个 PNG，只下载一次规划 ZIP，并复用一次 Socket.IO 握手。 |
-| 单文件读取兜底 | 在 Cloud 上传时注入二进制回读 302。该文件额外下载一次 ZIP 完成验证，后续文档继续使用单文件回读。 |
-| 同一文件出现两端改动 | 返回三方哈希和行级差异。push、pull 和双向同步均停止，重新下载确认两边改动仍在。 |
-| 推送进行中发生远端编辑 | 独立会话在实际执行的写前检查期间修改同一测试文件。工具通过 ZIP 复核后停止上传，两端编辑均保留。 |
-| 删除、排除规则与部分失败 | 本地删除被挂起。重新下载的远端 ZIP 确认排除了测试凭据、忽略的文档和编译产物。在客户端注入第二个文件的上传失败后，重试仅上传待完成的文件。 |
-| 远端空目录与本地同名文件 | 在独立测试项目中新建空目录。`sync_verify` 报告路径冲突，`sync_pull` 阻止执行。本地测试文件移除后，两端文件哈希一致。 |
-
-真机验收针对 Overleaf Cloud。同步使用 Overleaf 网页编辑器的内部接口，服务端接口变更可能影响兼容性。
-
-## 开发
-
-```bash
-uv sync --locked --extra dev
-uv run pytest
-uv run ruff check .
-```
-
-安装 `latexindent`、`chktex` 和 `latexmk` 可运行相应的集成测试。日常测试使用本地样例和模拟的 Overleaf 响应。可以在已知的独立测试项目上运行可选的 Cloud 回归。项目名称须有 `MCP Cloud Sync Smoke ` 前缀，运行前请给出该测试项目的实际 ID 和全名。
-
-```bash
-OVERLEAF_CLOUD_TEST_PROJECT_ID='独立测试项目的 24 位 ID' \
-OVERLEAF_CLOUD_TEST_PROJECT_NAME='MCP Cloud Sync Smoke 独立测试项目名称' \
-OVERLEAF_CLOUD_TEST_COOKIE='/absolute/path/to/.olauth' \
-uv run pytest -q -s tests/tools/test_overleaf_cloud.py
-```
-
-测试会核对编辑器返回的项目 ID 和名称，只创建和更新该次运行生成的测试文件与目录。
-
-## 上游与许可
-
-本项目 fork 自 [ghostiee-11/overleaf-mcp](https://github.com/ghostiee-11/overleaf-mcp)。上游功能演示见 [docs/demo.md](docs/demo.md)，项目采用 [MIT 许可证](LICENSE)。本项目独立于 Overleaf Ltd.。
+Forked from [ghostiee-11/overleaf-mcp](https://github.com/ghostiee-11/overleaf-mcp). See [docs/demo.md](docs/demo.md) for upstream feature demos. Licensed under the [MIT License](LICENSE). This project is independent of and not affiliated with Overleaf Ltd.
