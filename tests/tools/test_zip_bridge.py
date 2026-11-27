@@ -88,3 +88,52 @@ def test_export_excludes_cookie_ignore_and_linked_files(tmp_path):
     assert export_overleaf_zip(root, output, str(cookie)).ok
     with zipfile.ZipFile(output) as archive:
         assert archive.namelist() == ["main.tex"]
+
+
+def test_import_excludes_private_paths_even_with_explicit_overwrite(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    incoming = tmp_path / "paper.zip"
+    protected = [".olauth", "custom.auth", ".overleaf-sync/state.json", ".git/config", ".overleafignore"]
+    (root / ".olauth").write_bytes(b"existing fixture")
+    (root / "custom.auth").write_bytes(b"configured fixture")
+    with zipfile.ZipFile(incoming, "w") as zf:
+        for path in protected:
+            zf.writestr(path, b"replacement")
+        zf.writestr("sections/intro.tex", b"intro")
+        zf.writestr("empty/", b"")
+
+    result = import_overleaf_zip(root, incoming, str(root / "custom.auth"), overwrite=True)
+    assert result.ok and result.data["files_extracted"] == 1
+    assert (root / "sections/intro.tex").read_bytes() == b"intro"
+    assert (root / "empty").is_dir()
+    assert (root / ".olauth").read_bytes() == b"existing fixture"
+    assert (root / "custom.auth").read_bytes() == b"configured fixture"
+    assert all(not (root / path).exists() for path in protected[2:])
+
+
+def test_zip_import_conflict_is_detected_before_any_file_is_written(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "main.tex").write_bytes(b"local")
+    incoming = tmp_path / "paper.zip"
+    with zipfile.ZipFile(incoming, "w") as zf:
+        zf.writestr("new.tex", b"new")
+        zf.writestr("main.tex", b"remote")
+
+    result = import_overleaf_zip(root, incoming)
+    assert not result.ok
+    assert result.data["conflicts"] == [{"path": "main.tex", "state": "existing_file_differs"}]
+    assert (root / "main.tex").read_bytes() == b"local"
+    assert not (root / "new.tex").exists()
+    assert import_overleaf_zip(root, incoming, overwrite=True).ok
+    assert (root / "main.tex").read_bytes() == b"remote"
+
+
+def test_zip_export_refuses_to_overwrite_configured_cookie(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    cookie = tmp_path / "external.session"
+    cookie.write_bytes(b"synthetic cookie")
+    assert not export_overleaf_zip(root, cookie, str(cookie)).ok
+    assert cookie.read_bytes() == b"synthetic cookie"

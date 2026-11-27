@@ -12,22 +12,25 @@ import zipfile
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path, PureWindowsPath
-from typing import Callable
+from typing import Callable, Collection
 
 from pathspec import GitIgnoreSpec
 
 STATE_DIR = ".overleaf-sync"
 IGNORE_FILE = ".overleafignore"
+INCLUDE_FILE = ".overleafinclude"
 
+_GIT_PROJECT_FILES = {".gitignore", ".gitattributes", ".gitmodules", ".gitkeep", ".github"}
 _PRIVATE = (
     ".git", ".gitignore", ".gitattributes", ".gitmodules", ".gitconfig", ".git-credentials",
     ".gitkeep", ".github", ".hg", ".svn",
-    ".olauth", ".olauth.*", "*.olauth", ".env", ".env.*", "*.env", ".netrc", "_netrc",
+    ".olauth", ".olauth.*", "*.olauth", ".env", ".env.*", "*.env", ".envrc", ".envrc.*",
+    ".netrc", "_netrc",
     ".npmrc", ".pypirc", ".ssh", ".aws", ".gnupg", ".codex", ".claude", ".mcp.json",
     "auth.json", "token.json", ".secrets",
     "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*",
     "credentials", "credentials.*", "secrets", "secrets.*",
-    STATE_DIR, IGNORE_FILE,
+    STATE_DIR, IGNORE_FILE, INCLUDE_FILE,
 )
 _DEFAULT_IGNORE = (
     ".build", "build", ".venv", "node_modules", "__pycache__", ".pytest_cache",
@@ -95,24 +98,42 @@ class IgnoreRules:
             for candidate in (configured, configured.resolve()):
                 if candidate.is_relative_to(root):
                     self.cookie_paths.add(path_key(candidate.relative_to(root).as_posix()))
-        local_rules = root / IGNORE_FILE
-        try:
-            custom = read_regular(local_rules).decode("utf-8").splitlines()
-        except FileNotFoundError:
-            custom = []
-        except (OSError, UnicodeError, SyncError) as err:
-            raise SyncError("could not read .overleafignore as a regular UTF-8 file") from err
-        try:
-            self.spec = GitIgnoreSpec.from_lines([*_DEFAULT_IGNORE, *custom])
-        except ValueError as err:
-            raise SyncError("invalid .overleafignore pattern") from err
+        self.spec, ignored_digest = self._load(root / IGNORE_FILE, _DEFAULT_IGNORE)
+        self.includes, included_digest = self._load(root / INCLUDE_FILE)
+        self.fingerprint = (ignored_digest, included_digest, sorted(self.cookie_paths))
 
-    def ignored(self, path: str, *, directory: bool = False) -> bool:
-        parts = path_parts(path)
-        if (
-            any(fnmatchcase(part.casefold(), pattern.casefold()) for part in parts for pattern in _PRIVATE)
+    @staticmethod
+    def _load(path: Path, defaults: tuple[str, ...] = ()) -> tuple[GitIgnoreSpec, str | None]:
+        try:
+            content = read_regular(path)
+        except FileNotFoundError:
+            return GitIgnoreSpec.from_lines(defaults), None
+        except (OSError, SyncError) as err:
+            raise SyncError(f"could not read {path.name} as a regular UTF-8 file") from err
+        try:
+            return (
+                GitIgnoreSpec.from_lines([*defaults, *content.decode("utf-8").splitlines()]),
+                sha256(content),
+            )
+        except ValueError as err:
+            raise SyncError(f"invalid {path.name} rule file") from err
+
+    def allows_new(self, path: str) -> bool:
+        return self.fingerprint[1] is None or self.includes.match_file(path)
+
+    def protected(self, path: str, *, git_project: bool = False) -> bool:
+        return (
+            any(
+                fnmatchcase(part.casefold(), pattern.casefold())
+                for part in path_parts(path) for pattern in _PRIVATE
+                if not git_project or pattern not in _GIT_PROJECT_FILES
+            )
             or path_key(path) in self.cookie_paths
-        ):
+        )
+
+    def ignored(self, path: str, *, directory: bool = False, git_project: bool = False) -> bool:
+        parts = path_parts(path)
+        if self.protected(path, git_project=git_project):
             return True
         for index in range(1, len(parts)):
             if self.spec.match_file("/".join(parts[:index]) + "/"):
@@ -133,6 +154,7 @@ class ProjectFile:
 class Snapshot:
     files: dict[str, ProjectFile] = field(default_factory=dict)
     layout: dict[str, str] = field(default_factory=dict)
+    unlisted: list[str] = field(default_factory=list)
     _keys: dict[str, str] = field(default_factory=dict)
 
     def add(self, path: str, kind: str) -> None:
@@ -146,11 +168,41 @@ class Snapshot:
         return {path: file.digest for path, file in self.files.items()}
 
 
+def namespace_conflicts(
+    local: Snapshot, remote: Snapshot, selected: list[str] | None = None
+) -> list[dict]:
+    conflicts = []
+    selected_keys = [path_key(path) for path in selected] if selected is not None else None
+    remote_keys = {path_key(path): path for path in remote.layout}
+    for path, local_kind in sorted(local.layout.items()):
+        key = path_key(path)
+        if selected_keys is not None and not any(
+            key == target or key.startswith(target + "/") or target.startswith(key + "/")
+            for target in selected_keys
+        ):
+            continue
+        other = remote_keys.get(key)
+        if other is None:
+            continue
+        remote_kind = remote.layout[other]
+        if path != other or local_kind != remote_kind:
+            conflicts.append({
+                "path": path,
+                "remote_path": other,
+                "local_kind": local_kind,
+                "remote_kind": remote_kind,
+                "state": "path_conflict",
+            })
+    return conflicts
+
+
 def is_reparse_point(info: os.stat_result) -> bool:
     return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def local_snapshot(root: Path, rules: IgnoreRules) -> Snapshot:
+def local_snapshot(
+    root: Path, rules: IgnoreRules, *, tracked: Collection[str] | None = None
+) -> Snapshot:
     snapshot = Snapshot()
 
     def walk(directory: Path) -> None:
@@ -165,7 +217,10 @@ def local_snapshot(root: Path, rules: IgnoreRules) -> Snapshot:
                 walk(path)
             elif stat.S_ISREG(mode.st_mode) and mode.st_nlink == 1:
                 snapshot.add(relative, "file")
-                snapshot.files[relative] = ProjectFile(read_regular(local_target(root, relative)))
+                if tracked is not None and relative not in tracked and not rules.allows_new(relative):
+                    snapshot.unlisted.append(relative)
+                else:
+                    snapshot.files[relative] = ProjectFile(read_regular(local_target(root, relative)))
             else:
                 snapshot.add(relative, "blocked")
 
@@ -198,7 +253,7 @@ def zip_snapshot(content: bytes, rules: IgnoreRules) -> Snapshot:
                 if not directory:
                     snapshot.files[path] = ProjectFile(archive.read(entry))
     except (zipfile.BadZipFile, NotImplementedError, RuntimeError) as err:
-        raise SyncError("invalid or unsupported ZIP returned by Overleaf") from err
+        raise SyncError("invalid or unsupported project ZIP") from err
     return snapshot
 
 

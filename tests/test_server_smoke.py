@@ -40,6 +40,7 @@ def test_local_mode_has_base_tools_and_zip_but_not_sync(tmp_path: Path):
         "sync_push",
         "sync_project",
         "sync_verify",
+        "sync_resolve_conflict",
     }
     assert expected.issubset(set(tool_names))
     # Git sync tools must NOT be present in local mode
@@ -70,8 +71,8 @@ async def test_sync_mcp_routes_dry_run_and_bound_project(tmp_path, monkeypatch):
     project_id = "1" * 24
     calls = []
 
-    def sync(root, bound_id, cookie, action, *, dry_run, path):
-        calls.append((root, bound_id, cookie, action, dry_run, path))
+    def sync(root, bound_id, cookie, action, *, dry_run, path, expected_plan_id, paths, resolution):
+        calls.append((root, bound_id, cookie, action, dry_run, path, expected_plan_id, paths, resolution))
         return ok({"action": action})
 
     monkeypatch.setattr(server_module, "sync", sync)
@@ -84,15 +85,23 @@ async def test_sync_mcp_routes_dry_run_and_bound_project(tmp_path, monkeypatch):
     await server.call_tool("sync_pull", {"dry_run": True})
     await server.call_tool("sync_status", {})
     await server.call_tool("sync_diff", {"path": "chapters/intro.tex"})
-    await server.call_tool("sync_project", {"dry_run": False})
+    await server.call_tool("sync_project", {
+        "dry_run": False, "expected_plan_id": "a" * 64, "paths": ["chapter.tex"],
+    })
     await server.call_tool("sync_verify", {})
+    await server.call_tool("sync_resolve_conflict", {
+        "path": "chapter.tex", "keep": "local",
+        "expected_local_sha256": "1" * 64, "expected_remote_sha256": "2" * 64,
+    })
     await server.call_tool("olsync_push", {"project_name": "Different project", "dry_run": False})
     assert all(call[:3] == (tmp_path, project_id, "/tmp/overleaf-test-cookie") for call in calls)
     assert [call[3:] for call in calls] == [
-        ("push", True, None),
-        ("pull", True, None),
-        ("status", False, None),
-        ("diff", False, "chapters/intro.tex"),
-        ("project", False, None),
-        ("verify", False, None),
+        ("push", True, None, None, None, None),
+        ("pull", True, None, None, None, None),
+        ("status", False, None, None, None, None),
+        ("diff", False, "chapters/intro.tex", None, None, None),
+        ("project", False, None, "a" * 64, ["chapter.tex"], None),
+        ("verify", False, None, None, None, None),
+        ("resolve", True, None, None, ["chapter.tex"],
+         server_module.ConflictResolution("local", "1" * 64, "2" * 64)),
     ]

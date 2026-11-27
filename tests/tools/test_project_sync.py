@@ -82,8 +82,21 @@ def project(tmp_path, monkeypatch):
     cookie.write_bytes(pickle.dumps({"cookie": {"overleaf_session2": "sensitive"}}))
     remote = FakeProject(monkeypatch)
 
-    def run(action, *, dry_run=None, path=None, project_id=PROJECT_ID):
-        return project_sync.sync(root, project_id, str(cookie), action, dry_run=dry_run, path=path)
+    def request(action, **kwargs):
+        project_id = kwargs.pop("project_id", PROJECT_ID)
+        return project_sync.sync(root, project_id, str(project.cookie), action, **kwargs)
+
+    def run(action, *, dry_run=None, expected_plan_id=None, **kwargs):
+        applying = dry_run is False or (dry_run is None and action == "pull")
+        if applying and expected_plan_id is None:
+            preview = request(action, dry_run=True, **kwargs)
+            if not preview.ok:
+                return preview
+            expected_plan_id = preview.data["plan_id"]
+        return request(
+            action, dry_run=False if applying else dry_run, expected_plan_id=expected_plan_id,
+            **kwargs,
+        )
 
     def write(path, data):
         target = root / path
@@ -93,7 +106,10 @@ def project(tmp_path, monkeypatch):
     def base():
         return json.loads((root / STATE_DIR / "state.json").read_text())["files"]
 
-    return SimpleNamespace(root=root, cookie=cookie, remote=remote, run=run, write=write, base=base)
+    project = SimpleNamespace(
+        root=root, cookie=cookie, remote=remote, run=run, request=request, write=write, base=base,
+    )
+    return project
 
 
 def test_recursive_preview_push_and_incremental_checksum(project):
@@ -202,6 +218,7 @@ def test_remote_edit_between_plan_and_upload_is_preserved(project):
     project.remote.files["main.tex"] = b"base"
     assert project.run("pull").ok
     project.write("main.tex", b"local")
+    plan_id = project.run("push", dry_run=True).data["plan_id"]
     initial = project.remote.downloads
 
     def concurrent_update():
@@ -209,7 +226,7 @@ def test_remote_edit_between_plan_and_upload_is_preserved(project):
             project.remote.files["main.tex"] = b"concurrent"
 
     project.remote.before_download = concurrent_update
-    result = project.run("push", dry_run=False)
+    result = project.run("push", dry_run=False, expected_plan_id=plan_id)
     assert not result.ok
     assert result.data["stopped_at"] == "main.tex"
     assert result.data["concurrent_remote_changes"][0]["path"] == "main.tex"
@@ -222,6 +239,7 @@ def test_local_edit_between_pull_plan_and_write_is_preserved(project):
     project.remote.files["main.tex"] = b"base"
     assert project.run("pull").ok
     project.remote.files["main.tex"] = b"remote"
+    plan_id = project.run("pull", dry_run=True).data["plan_id"]
     initial = project.remote.downloads
 
     def concurrent_update():
@@ -229,7 +247,7 @@ def test_local_edit_between_pull_plan_and_write_is_preserved(project):
             project.write("main.tex", b"concurrent local")
 
     project.remote.before_download = concurrent_update
-    result = project.run("pull")
+    result = project.run("pull", expected_plan_id=plan_id)
     assert not result.ok and "local file changed" in result.error
     assert (project.root / "main.tex").read_bytes() == b"concurrent local"
 
@@ -293,9 +311,7 @@ def test_credential_and_auxiliary_exclusions_apply_on_both_sides(project):
     project.write(".overleafignore", b"notes/*\n!notes/keep.md\n!.env\n!account.dat\n")
     project.write("notes/keep.md", b"shared")
     project.write("main.tex", b"paper")
-    result = project_sync.sync(
-        project.root, PROJECT_ID, str(project.cookie), "project", dry_run=False
-    )
+    result = project.run("project", dry_run=False)
     assert result.ok, result
     assert set(file["path"] for file in result.data["files"]) == {"main.tex", "notes/keep.md"}
     assert set(project.remote.files) == {*ignored, "main.tex", "notes/keep.md"}
@@ -334,11 +350,12 @@ def test_folder_and_project_id_guards(project):
 
 def test_parallel_worktree_sync_does_not_write(project):
     state = project_sync.SyncState(project.root, PROJECT_ID)
+    plan_id = project.run("pull", dry_run=True).data["plan_id"]
     with state.lock():
-        result = project.run("pull")
+        result = project.run("pull", expected_plan_id=plan_id)
     assert not result.ok
     assert "another sync" in result.error
-    assert not project.remote.downloads
+    assert project.remote.downloads == 1
 
 
 def test_malformed_zip_validates_before_writing_any_file(project):
@@ -387,16 +404,217 @@ def test_status_reports_empty_remote_folders_and_can_still_read_if_socket_is_dow
 def test_pull_reads_one_zip_for_multiple_files_and_detects_later_remote_change(project):
     project.remote.files = {"a.tex": b"a", "b.tex": b"b", "c.tex": b"c"}
 
+    plan_id = project.run("pull", dry_run=True).data["plan_id"]
+    initial = project.remote.downloads
+
     def concurrent_change():
-        if project.remote.downloads == 3:
+        if project.remote.downloads == initial + 3:
             project.remote.files["a.tex"] = b"remote new"
 
     project.remote.before_download = concurrent_change
-    result = project.run("pull")
+    result = project.run("pull", expected_plan_id=plan_id)
     assert not result.ok
-    assert project.remote.downloads == 3
+    assert project.remote.downloads == initial + 3
     assert result.data["concurrent_remote_changes"][0]["path"] == "a.tex"
     assert {entry["path"] for entry in result.data["completed"]} == {"a.tex", "b.tex", "c.tex"}
     assert (project.root / "a.tex").read_bytes() == b"a"
     assert project.run("pull").ok
     assert (project.root / "a.tex").read_bytes() == b"remote new"
+
+
+@pytest.mark.parametrize("change", ["local_add", "local_edit", "remote_edit", "rules", "folder"])
+def test_confirmed_plan_rejects_drift_before_mutating(project, change):
+    project.remote.files["main.tex"] = b"base"
+    assert project.run("pull").ok
+    project.write("main.tex", b"local")
+    preview = project.request("push")
+    before = project.base()
+    assert preview.ok and preview.data["dry_run"]
+    assert preview.data["plan_id"] == project.request("push").data["plan_id"]
+    if change == "local_add":
+        project.write("new-notes.md", b"private")
+    elif change == "local_edit":
+        project.write("main.tex", b"changed")
+    elif change == "remote_edit":
+        project.remote.files["main.tex"] = b"collaborator"
+    elif change == "rules":
+        project.write(".overleafignore", b"# comment still changes the reviewed rule file\n")
+    else:
+        project.remote.folders[""] = "3" * 24
+
+    applied = project.request("push", dry_run=False, expected_plan_id=preview.data["plan_id"])
+    assert not applied.ok and applied.error == "sync plan changed since preview"
+    assert applied.data["plan_id"] != preview.data["plan_id"]
+    assert not project.remote.writes and project.base() == before
+
+
+def test_writes_require_action_specific_plan(project):
+    project.write("main.tex", b"new")
+    result = project.request("push", dry_run=False)
+    assert not result.ok and "expected_plan_id" in result.error
+    assert not project.remote.downloads
+    preview_id = project.request("project").data["plan_id"]
+    assert not project.request("push", dry_run=False, expected_plan_id=preview_id).ok
+    assert not project.remote.writes
+    assert not (project.root / STATE_DIR / "state.json").exists()
+
+
+def test_strict_include_only_allows_declared_new_files(project):
+    project.remote.files["existing.yaml"] = b"remote initial"
+    project.remote.files["held.csv"] = b"will become a held deletion"
+    assert project.run("pull").ok
+    del project.remote.files["held.csv"]
+    project.write(".overleafinclude", b"/figures/\n!/figures/notes.md\n/.envrc\n")
+    project.write(".overleafignore", b"/figures/trial.pdf\n")
+    project.write("existing.yaml", b"local edit")
+    project.write("figures/paper.pdf", b"figure")
+    project.write("figures/trial.pdf", b"ignored")
+    project.write("figures/notes.md", b"not included")
+    project.write("unreviewed.md", b"private")
+    project.write(".envrc", b"protected")
+
+    preview = project.request("push")
+    assert {entry["path"] for entry in preview.data["operations"]} == {
+        "existing.yaml", "figures/paper.pdf",
+    }
+    assert preview.data["unlisted_local_files"] == ["figures/notes.md", "unreviewed.md"]
+    assert [row["path"] for row in preview.data["held_deletions"]] == ["held.csv"]
+    applied = project.request("push", dry_run=False, expected_plan_id=preview.data["plan_id"])
+    assert applied.ok
+    assert project.remote.files == {"existing.yaml": b"local edit", "figures/paper.pdf": b"figure"}
+
+
+def test_include_rules_are_bound_to_the_preview(project):
+    project.write("main.tex", b"new")
+    project.write(".overleafinclude", b"main.tex\n")
+    plan = project.request("push").data["plan_id"]
+    project.write(".overleafinclude", b"# same effective scope\nmain.tex\n")
+    result = project.request("push", dry_run=False, expected_plan_id=plan)
+    assert not result.ok and "plan changed" in result.error
+    assert not project.remote.writes
+
+
+def test_file_selection_is_bound_and_allows_unrelated_conflicts_to_remain(project):
+    project.remote.files["conflict.tex"] = b"base"
+    assert project.run("pull").ok
+    project.remote.files["conflict.tex"] = b"remote"
+    project.write("conflict.tex", b"local")
+    project.write("selected.tex", b"selected")
+    project.write("unselected.tex", b"another local change")
+    assert not project.run("push", dry_run=False).ok
+
+    preview = project.request("push", paths=["selected.tex"])
+    assert preview.ok and not preview.data["conflicts"]
+    assert [op["path"] for op in preview.data["operations"]] == ["selected.tex"]
+    plan_id = preview.data["plan_id"]
+    assert not project.request(
+        "push", dry_run=False, paths=["unselected.tex"], expected_plan_id=plan_id,
+    ).ok
+    result = project.request("push", dry_run=False, paths=["selected.tex"], expected_plan_id=plan_id)
+    assert result.ok and not result.data["consistent"]
+    assert project.remote.files == {"conflict.tex": b"remote", "selected.tex": b"selected"}
+
+
+def test_scoped_pull_preserves_a_blocked_ancestor(project, tmp_path):
+    (project.root / "chapters").symlink_to(tmp_path, target_is_directory=True)
+    project.remote.files["chapters/main.tex"] = b"remote"
+    result = project.run("pull", paths=["chapters/main.tex"])
+    assert not result.ok and result.data["conflicts"][0]["path"] == "chapters"
+    assert not (tmp_path / "main.tex").exists()
+
+
+@pytest.mark.parametrize("keep", ["local", "remote"])
+def test_resolve_requires_current_hashes_then_keeps_the_reviewed_side(project, keep):
+    path = "paper.tex"
+    project.remote.files[path] = b"base\n"
+    assert project.run("pull").ok
+    project.remote.files[path] = b"remote edit\n"
+    merged = b"remote edit\nlocal edit\n"
+    project.write(path, merged)
+    assert not project.run("push", dry_run=False).ok
+
+    resolution = project_sync.ConflictResolution(keep, sha256(merged), sha256(b"remote edit\n"))
+    kwargs = {"paths": [path], "resolution": resolution}
+    preview = project.request("resolve", **kwargs)
+    assert preview.ok and preview.data["resolution"]["keep"] == keep
+    project.remote.files[path] = b"another remote edit\n"
+    result = project.request(
+        "resolve", dry_run=False, expected_plan_id=preview.data["plan_id"], **kwargs,
+    )
+    assert not result.ok and "no longer matches" in result.error
+    assert not project.remote.writes and (project.root / path).read_bytes() == merged
+    assert project.remote.files[path] == b"another remote edit\n"
+
+    project.remote.files[path] = b"remote edit\n"
+    result = project.request(
+        "resolve", dry_run=False, expected_plan_id=preview.data["plan_id"], **kwargs,
+    )
+    expected = merged if keep == "local" else b"remote edit\n"
+    assert result.ok and result.data["consistent"]
+    assert project.remote.files[path] == (project.root / path).read_bytes() == expected
+    assert project.base()[path] == sha256(expected)
+
+
+def test_resolve_cannot_propagate_a_deletion(project):
+    project.remote.files["main.tex"] = b"base"
+    assert project.run("pull").ok
+    (project.root / "main.tex").unlink()
+    project.remote.files["main.tex"] = b"changed remotely"
+    resolution = project_sync.ConflictResolution(
+        "local", sha256(b""), sha256(b"changed remotely"),
+    )
+    result = project.request("resolve", paths=["main.tex"], resolution=resolution)
+    assert not result.ok and not project.remote.writes
+
+
+def test_push_reuses_readback_for_the_next_existing_parent(project):
+    for index in range(10):
+        project.write(f"file-{index}.tex", f"file {index}\n".encode())
+    plan_id = project.request("push").data["plan_id"]
+    before = project.remote.downloads
+    result = project.request("push", dry_run=False, expected_plan_id=plan_id)
+    assert result.ok and len(result.data["completed"]) == 10
+    assert project.remote.downloads - before == 12
+
+
+def test_push_verifies_sent_file_even_if_the_next_folder_check_fails(project, monkeypatch):
+    project.write("a.tex", b"already sent")
+    project.write("b.tex", b"should be held")
+    plan_id = project.request("push").data["plan_id"]
+    original = project_sync.RemoteProject.ensure_parent
+
+    def arrive_at_a_missing_folder(remote, path, folders):
+        if path == "b.tex":
+            raise project_sync.SyncError("next folder changed")
+        return original(remote, path, folders)
+
+    monkeypatch.setattr(project_sync.RemoteProject, "ensure_parent", arrive_at_a_missing_folder)
+    result = project.request("push", dry_run=False, expected_plan_id=plan_id)
+    assert not result.ok and result.error == "next folder changed"
+    assert result.data["stopped_at"] == "b.tex"
+    assert [item["path"] for item in result.data["completed"]] == ["a.tex"]
+    assert project.base() == {"a.tex": sha256(b"already sent")}
+    assert project.remote.writes == [("upload", "a.tex")]
+
+
+def test_worktree_lock_is_shared_between_processes(project):
+    import subprocess
+    import sys
+
+    state = project_sync.SyncState(project.root, PROJECT_ID)
+    program = """
+from pathlib import Path
+import sys
+from overleaf_mcp.tools.project_sync import SyncError, SyncState
+
+try:
+    with SyncState(Path(sys.argv[1]), sys.argv[2]).lock():
+        raise SystemExit(2)
+except SyncError as error:
+    assert "another sync" in str(error)
+"""
+    with state.lock():
+        subprocess.run(
+            [sys.executable, "-c", program, str(project.root), PROJECT_ID],
+            check=True, timeout=10,
+        )

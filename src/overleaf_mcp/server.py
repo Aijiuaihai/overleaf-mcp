@@ -1,5 +1,5 @@
 """Build the FastMCP server and register v0.1 tools."""
-from typing import Mapping
+from typing import Literal, Mapping
 
 from mcp.server.fastmcp import FastMCP
 
@@ -25,7 +25,7 @@ from overleaf_mcp.tools.olsync import (
     olsync_pull as _olsync_pull,
     olsync_push as _olsync_push,
 )
-from overleaf_mcp.tools.project_sync import SyncAction, sync
+from overleaf_mcp.tools.project_sync import ConflictResolution, SyncAction, sync
 from overleaf_mcp.tools.structure import get_project_structure as _get_project_structure
 from overleaf_mcp.tools.zip_bridge import export_overleaf_zip as _export_zip
 from overleaf_mcp.tools.zip_bridge import import_overleaf_zip as _import_zip
@@ -147,10 +147,12 @@ def build_server(env: Mapping[str, str]) -> tuple[FastMCP, Config, list[str]]:
         return _explain_log(log_text).model_dump()
 
     # ZIP bridge — available in every mode
-    @_register("import_overleaf_zip", "Extract an Overleaf project zip into the project root.")
-    def _t_import_zip(zip_path: str) -> dict:
+    @_register("import_overleaf_zip", "Safely import a ZIP; existing differing files need overwrite=true.")
+    def _t_import_zip(zip_path: str, overwrite: bool = False) -> dict:
         from pathlib import Path as _P
-        return _import_zip(config.project_root, _P(zip_path)).model_dump()
+        return _import_zip(
+            config.project_root, _P(zip_path), config.ols_cookie_path, overwrite=overwrite,
+        ).model_dump()
 
     @_register("export_overleaf_zip", "Zip the project root for upload back to Overleaf.")
     def _t_export_zip(out_path: str) -> dict:
@@ -164,20 +166,27 @@ def build_server(env: Mapping[str, str]) -> tuple[FastMCP, Config, list[str]]:
 
         @_register("pull_from_overleaf", "Clone or pull --rebase the Overleaf project.")
         def _t_pull() -> dict:
-            return _pull(config.project_root, git_url, git_token).model_dump()
+            return _pull(config.project_root, git_url, git_token, config.ols_cookie_path).model_dump()
 
-        @_register("push_to_overleaf", "Stage all changes, commit with message, push.")
+        @_register("push_to_overleaf", "Commit eligible files and push pending commits to the bound Git remote.")
         def _t_push(message: str) -> dict:
-            return _push(config.project_root, git_url, git_token, message).model_dump()
+            return _push(
+                config.project_root, git_url, git_token, message, config.ols_cookie_path,
+            ).model_dump()
 
-        @_register("overleaf_status", "Branch, ahead/behind, dirty state.")
-        def _t_status() -> dict:
-            return _overleaf_status(config.project_root).model_dump()
+        @_register("overleaf_status", "Git status; refresh=true fetches the configured upstream.")
+        def _t_status(refresh: bool = False) -> dict:
+            return _overleaf_status(config.project_root, git_url, git_token, refresh=refresh).model_dump()
 
-    def _sync(action: SyncAction, *, dry_run: bool = False, path: str | None = None) -> dict:
+    def _sync(
+        action: SyncAction, *, dry_run: bool = False, path: str | None = None,
+        expected_plan_id: str | None = None, paths: list[str] | None = None,
+        resolution: ConflictResolution | None = None,
+    ) -> dict:
         return sync(
             config.project_root, config.ols_project_id, config.ols_cookie_path,
-            action, dry_run=dry_run, path=path,
+            action, dry_run=dry_run, path=path, expected_plan_id=expected_plan_id,
+            paths=paths, resolution=resolution,
         ).model_dump()
 
     @_register("sync_status", "Show Base, Local and Remote SHA-256 states and the sync plan.")
@@ -189,16 +198,32 @@ def build_server(env: Mapping[str, str]) -> tuple[FastMCP, Config, list[str]]:
         return _sync("diff", path=path)
 
     @_register("sync_pull", "Pull remote changes with three-way conflict checks.")
-    def _t_sync_pull(dry_run: bool = False) -> dict:
-        return _sync("pull", dry_run=dry_run)
+    def _t_sync_pull(
+        dry_run: bool = True, expected_plan_id: str | None = None, paths: list[str] | None = None,
+    ) -> dict:
+        return _sync("pull", dry_run=dry_run, expected_plan_id=expected_plan_id, paths=paths)
 
     @_register("sync_push", "Plan or apply incremental uploads and verify them by reading back.")
-    def _t_sync_push(dry_run: bool = True) -> dict:
-        return _sync("push", dry_run=dry_run)
+    def _t_sync_push(
+        dry_run: bool = True, expected_plan_id: str | None = None, paths: list[str] | None = None,
+    ) -> dict:
+        return _sync("push", dry_run=dry_run, expected_plan_id=expected_plan_id, paths=paths)
 
     @_register("sync_project", "Plan or apply safe two-way sync without deleting files.")
-    def _t_sync_project(dry_run: bool = True) -> dict:
-        return _sync("project", dry_run=dry_run)
+    def _t_sync_project(
+        dry_run: bool = True, expected_plan_id: str | None = None, paths: list[str] | None = None,
+    ) -> dict:
+        return _sync("project", dry_run=dry_run, expected_plan_id=expected_plan_id, paths=paths)
+
+    @_register("sync_resolve_conflict", "Resolve one reviewed conflict by keeping the chosen side.")
+    def _t_sync_resolve_conflict(
+        path: str, keep: Literal["local", "remote"], expected_local_sha256: str,
+        expected_remote_sha256: str, dry_run: bool = True, expected_plan_id: str | None = None,
+    ) -> dict:
+        return _sync(
+            "resolve", paths=[path], dry_run=dry_run, expected_plan_id=expected_plan_id,
+            resolution=ConflictResolution(keep, expected_local_sha256, expected_remote_sha256),
+        )
 
     @_register("sync_verify", "Verify local and remote managed bytes by SHA-256.")
     def _t_sync_verify() -> dict:
@@ -209,34 +234,40 @@ def build_server(env: Mapping[str, str]) -> tuple[FastMCP, Config, list[str]]:
         "olsync_pull",
         "Pull remote changes into project_root (legacy alias for sync_pull).",
     )
-    def _t_olsync_pull(project_name: str | None = None, dry_run: bool = False) -> dict:
+    def _t_olsync_pull(
+        project_name: str | None = None, dry_run: bool = True, expected_plan_id: str | None = None,
+    ) -> dict:
         if config.ols_project_id:
             if project_name and project_name != config.ols_project_name:
                 return fail("project_name cannot override the configured Project ID").model_dump()
-            return _sync("pull", dry_run=dry_run)
+            return _sync("pull", dry_run=dry_run, expected_plan_id=expected_plan_id)
         name = project_name or config.ols_project_name
         return _olsync_pull(
             config.project_root,
             project_name=name,
             cookie_path=config.ols_cookie_path,
             dry_run=dry_run,
+            expected_plan_id=expected_plan_id,
         ).model_dump()
 
     @_register(
         "olsync_push",
         "Plan or push local changes to Overleaf (legacy alias for sync_push).",
     )
-    def _t_olsync_push(project_name: str | None = None, dry_run: bool = True) -> dict:
+    def _t_olsync_push(
+        project_name: str | None = None, dry_run: bool = True, expected_plan_id: str | None = None,
+    ) -> dict:
         if config.ols_project_id:
             if project_name and project_name != config.ols_project_name:
                 return fail("project_name cannot override the configured Project ID").model_dump()
-            return _sync("push", dry_run=dry_run)
+            return _sync("push", dry_run=dry_run, expected_plan_id=expected_plan_id)
         name = project_name or config.ols_project_name
         return _olsync_push(
             config.project_root,
             project_name=name,
             cookie_path=config.ols_cookie_path,
             dry_run=dry_run,
+            expected_plan_id=expected_plan_id,
         ).model_dump()
 
     @_register(

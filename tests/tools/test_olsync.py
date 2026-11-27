@@ -96,7 +96,11 @@ def test_pull_extracts_downloaded_zip(tmp_path, fake_cookie):
         patch.object(olsync.requests, "get", side_effect=fake_get),
         patch.object(olsync, "download_project", side_effect=download),
     ):
-        r = olsync.olsync_pull(tmp_path, project_name="MyProject")
+        preview = olsync.olsync_pull(tmp_path, project_name="MyProject")
+        r = olsync.olsync_pull(
+            tmp_path, project_name="MyProject", dry_run=False,
+            expected_plan_id=preview.data["plan_id"],
+        )
 
     assert r.ok
     assert len(r.data["completed"]) == 2
@@ -283,3 +287,32 @@ def test_socket_tls_uses_the_same_ca_bundle_as_requests(monkeypatch, tmp_path):
         session, "https://www.overleaf.com/socket.io/1/websocket/sid"
     ) is factory.return_value
     factory.assert_called_once_with(cafile=str(bundle))
+
+
+def test_socket_tree_retries_a_connection_reset_with_a_new_handshake(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    session = olsync.open_session({"cookie": {"overleaf_session2": "abc"}})
+    project_id = "1" * 24
+    project = {"_id": project_id, "rootFolder": [{"_id": "2" * 24}]}
+    handshake = Mock(side_effect=[
+        SimpleNamespace(status_code=200, text="first:20:60:websocket"),
+        SimpleNamespace(status_code=200, text="second:20:60:websocket"),
+    ])
+    monkeypatch.setattr(session, "get", handshake)
+    socket = MagicMock()
+    socket.__aenter__.return_value = socket
+    socket.recv = AsyncMock(return_value="5:::" + json.dumps({
+        "name": "joinProjectResponse", "args": [{"project": project}],
+    }))
+    connect = Mock(side_effect=[ConnectionResetError(), socket])
+    monkeypatch.setattr(olsync.websockets, "connect", connect)
+    backoff = AsyncMock()
+    monkeypatch.setattr(olsync.asyncio, "sleep", backoff)
+
+    result = olsync._fetch_project_tree(session, project_id)
+
+    assert result.ok and result.data == project
+    assert handshake.call_count == 2
+    assert [call.args[0].rsplit("/", 1)[-1] for call in connect.call_args_list] == ["first", "second"]
+    backoff.assert_awaited_once_with(1)

@@ -180,12 +180,18 @@ def _websocket_tls_context(session: requests.Session, url: str) -> ssl.SSLContex
 def _fetch_project_tree(session: requests.Session, project_id: str) -> ToolResult[dict[str, Any]]:
     """Read the tree from the editor's Socket.IO v0.9 joinProjectResponse."""
 
-    async def run() -> ToolResult[dict[str, Any]]:
+    transient_errors = (ConnectionError, requests.ConnectionError, websockets.ConnectionClosed)
+
+    async def query_once() -> ToolResult[dict[str, Any]]:
         handshake_url = "https://www.overleaf.com/socket.io/1/"
         try:
             response = session.get(
                 handshake_url, params={"projectId": project_id}, timeout=15, allow_redirects=False
             )
+        except requests.exceptions.SSLError:
+            return fail("could not verify the Overleaf Socket.IO handshake TLS certificate")
+        except requests.ConnectionError:
+            raise
         except requests.RequestException:
             return fail("Overleaf Socket.IO handshake failed")
         handshake = response.text.strip().split(":")
@@ -230,8 +236,20 @@ def _fetch_project_tree(session: requests.Session, project_id: str) -> ToolResul
             return fail("timed out waiting for Overleaf project tree")
         except ssl.SSLCertVerificationError:
             return fail("could not verify the Overleaf WebSocket TLS certificate")
+        except transient_errors:
+            raise
         except (OSError, ValueError, websockets.WebSocketException):
             return fail("could not read Overleaf project tree over WebSocket")
+
+    async def run() -> ToolResult[dict[str, Any]]:
+        try:
+            return await query_once()
+        except transient_errors:
+            await asyncio.sleep(1)
+        try:
+            return await query_once()
+        except transient_errors:
+            return fail("Overleaf project-tree connection dropped again after a read-only retry")
 
     try:
         asyncio.get_running_loop()
@@ -318,7 +336,10 @@ def open_session(auth: dict[str, Any]) -> requests.Session:
     return session
 
 
-def _legacy_sync(project_root: Path, project_name: str | None, cookie_path: str | None, action, dry_run):
+def _legacy_sync(
+    project_root: Path, project_name: str | None, cookie_path: str | None,
+    action, dry_run: bool, expected_plan_id: str | None,
+):
     """Resolve an unambiguous legacy name and run the same guarded sync."""
     from overleaf_mcp.tools.project_sync import sync
 
@@ -336,7 +357,10 @@ def _legacy_sync(project_root: Path, project_name: str | None, cookie_path: str 
         return fail(f"project {project_name!r} not found", f"Available projects: {names}")
     if len(matches) != 1:
         return fail("project name is ambiguous", "Set OVERLEAF_PROJECT_ID explicitly.")
-    return sync(project_root, matches[0].get("_id"), cookie_path, action, dry_run=dry_run)
+    return sync(
+        project_root, matches[0].get("_id"), cookie_path, action, dry_run=dry_run,
+        expected_plan_id=expected_plan_id,
+    )
 
 
 def olsync_pull(
@@ -344,9 +368,10 @@ def olsync_pull(
     project_name: str | None = None,
     cookie_path: str | None = None,
     *,
-    dry_run: bool = False,
+    dry_run: bool = True,
+    expected_plan_id: str | None = None,
 ) -> ToolResult[dict[str, Any]]:
-    return _legacy_sync(project_root, project_name, cookie_path, "pull", dry_run)
+    return _legacy_sync(project_root, project_name, cookie_path, "pull", dry_run, expected_plan_id)
 
 
 def olsync_push(
@@ -355,5 +380,6 @@ def olsync_push(
     cookie_path: str | None = None,
     *,
     dry_run: bool = True,
+    expected_plan_id: str | None = None,
 ) -> ToolResult[dict[str, Any]]:
-    return _legacy_sync(project_root, project_name, cookie_path, "push", dry_run)
+    return _legacy_sync(project_root, project_name, cookie_path, "push", dry_run, expected_plan_id)

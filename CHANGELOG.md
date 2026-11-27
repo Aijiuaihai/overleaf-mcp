@@ -3,6 +3,16 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- Bind every web sync write to the SHA-256 ID of its reviewed dry-run.
+- Add optional strict inclusion of new local files, path-scoped sync, and explicit
+  single-file conflict resolution with reviewed hashes for both copies.
+- Apply shared path protection to ZIP import and pin Premium Git operations to
+  the configured upstream. Retry pending Git commits without requiring a new edit.
+- Reuse verified reads between uploads to existing folders while keeping pre-write checks.
+- Add opt-in live regression coverage for a separately identified Cloud test project.
+
 ## 1.0.1 — 2026-07-06
 
 ### Fixed

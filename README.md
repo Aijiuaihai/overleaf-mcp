@@ -45,38 +45,41 @@ codex mcp list
 
 ### 3. 预览、编辑与同步
 
-1. 调用 `sync_pull(dry_run=true)` 查看首次拉取计划，再以 `dry_run=false` 执行。
-2. 在本地编辑论文、参考文献、宏包、样式和图表资源。可先运行静态检查或本地编译。
-3. 用 `sync_diff` 检查差异。调用 `sync_push` 预览上传计划，确认后以 `dry_run=false` 执行。
-4. 调用 `sync_verify` 检查本地和 Overleaf 的受管文件是否一致。两边都存在可同步改动时，用 `sync_project` 预览并执行双向计划。
+1. 调用 `sync_pull()` 预览首次拉取，记录返回的 `plan_id`。
+2. 确认计划后，调用同一个工具，传入 `dry_run=false` 和 `expected_plan_id=<刚才的 plan_id>`。
+3. 在本地修改论文、参考文献和图表资源。用 `sync_diff` 查看差异，再按相同方式预览并执行 `sync_push`。
+4. 两边都有可同步的改动时，预览并执行 `sync_project`。最后调用 `sync_verify`。
 
 ## Overleaf 同步工具
 
 | 工具 | 功能 |
 | --- | --- |
-| `sync_status` | 查看每个受管文件的 Base、Local、Remote SHA-256、同步方向、冲突和远端目录。 |
-| `sync_diff(path=None)` | 查看 Remote → Local 的统一差异。可指定一个相对路径。二进制文件通过哈希比较。 |
-| `sync_pull(dry_run=False)` | 拉取远端新增或修改的文件。传入 `dry_run=true` 可预览。 |
-| `sync_push(dry_run=True)` | 增量上传本地新增或修改的文件，按需创建多级目录，并在上传后重新下载源码核对哈希。 |
-| `sync_project(dry_run=True)` | 在一次执行中应用两个方向上互不冲突的改动。 |
-| `sync_verify` | 比较两边的受管文件列表和 SHA-256，返回 `consistent`。 |
+| `sync_status` | 查看 Base、Local、Remote 三方哈希、同步方向、冲突和目录。 |
+| `sync_diff(path=None)` | 查看 Remote → Local 的文本差异。可指定一个相对路径，二进制文件通过哈希比较。 |
+| `sync_pull` | 拉取远端新增或修改的文件。 |
+| `sync_push` | 上传本地新增或修改的文件，按需创建多级目录，写前复查并在上传后回读。 |
+| `sync_project` | 同一次执行中应用两个方向上互不冲突的改动。 |
+| `sync_resolve_conflict` | 处理单个冲突文件。传入 `path`、`keep="local"` 或 `"remote"`，以及 `expected_local_sha256` 和 `expected_remote_sha256`。 |
+| `sync_verify` | 比较两边受管文件列表和 SHA-256，返回 `consistent`。 |
 
-同步支持 `.tex`、`.bib`、`.sty`、`.cls` 以及图像、PDF 等二进制资源。推送只上传内容有变化的文件。预览会访问 Overleaf 获取当前状态，实际执行时会重新计算计划。
+四个可写的网页同步工具默认 `dry_run=true`。实际执行需要同一工具的 `plan_id`。预览绑定工作区、Project ID、路径、文件哈希、目录标识和规则文件。复查发现计划漂移时会停止写入，需要重新预览和确认。
 
-`olsync_list_projects` 可查看会话可访问的项目名、ID 和权限，`olsync_login_instructions` 提供登录指引。`olsync_pull` 和 `olsync_push` 仍可调用，并使用相同的同步检查。
+`sync_pull`、`sync_push` 和 `sync_project` 接受 `paths`，例如 `["chapters/method.tex"]`。预览和执行须使用相同路径。默认对整个项目规划，发现任一受管文件冲突就停止整个计划。指定路径的操作仍检查该路径和其祖先目录。
 
-## 冲突处理与重试
+同步支持 `.tex`、`.bib`、`.sty`、`.cls`、图像和 PDF 等资源。目标目录都已存在时，执行 10 个文件的推送需要 12 次源码 ZIP 读取，独立的 dry-run 另需一次。每次相邻写入之间的读取既验证上一文件，也为下一文件提供写前校验。
 
-首次实际同步通过计划检查后，工作区绑定到固定 Project ID。`.overleaf-sync/state.json` 保存受管文件经过核对的基准哈希（Base）。同步时会将 Base 与本地内容（Local）、远端内容（Remote）对照。
+`olsync_list_projects` 可列出可访问的项目名、ID 和权限，`olsync_login_instructions` 提供登录指引。兼容工具 `olsync_pull` 和 `olsync_push` 使用相同的计划确认规则。
 
-- 同一路径在两边被修改成不同内容时，实际同步会返回冲突路径、三方哈希和可用的文本差异，并停止本次写入。首次同步时，两边已有的同名不同内容也按冲突处理。
-- 处理冲突时，可以先保存两个版本，再在本地或 Overleaf 确定最终内容。同步工具会保留待处理的单边删除。跨端删除和自动合并需要人工处理。
-- 上传前会复查远端状态，上传后会回读并逐文件保存已确认的哈希。如果中途失败，可根据 `completed` 和 `stopped_at` 查看进度，再预览重试。两端已经一致的文件会跳过上传。
-- 网页上传接口缺少原子的版本前置条件。最后一次复查与上传之间仍存在并发覆盖窗口。Overleaf 返回 HTTP 429 时，等待限流解除后重新查看状态再重试。
+## 冲突与重试
 
-## 同步排除规则
+- 首次实际同步绑定固定 Project ID，并在 `.overleaf-sync/state.json` 记录经过验证的基准哈希。两边独立修改同一个文件时，返回冲突路径、三方哈希和可用的文本差异。首次同步遇到同名但内容不同的文件也会暂停。
+- 要确认某一版本，先查看 `sync_diff`，再用两边的当前 SHA-256 预览 `sync_resolve_conflict`。若已手工合并到本地，选择 `keep="local"`，以当前本地合并稿的哈希进行确认。第三方在确认期间修改文件时会触发重新审阅。
+- 部分上传失败时，根据 `completed` 和 `stopped_at` 核对进度，再生成新的计划。已一致的文件会跳过。单边删除继续挂起，由用户处理。
+- 网页上传缺少原子版本前置条件。最后一次复查与上传之间仍存在并发覆盖窗口。Overleaf 返回 HTTP 429 时，等待限流解除再查看状态。
 
-在论文工作区根目录创建 `.overleafignore`，使用与 `.gitignore` 相同的通配规则。例如，可以排除以下路径。
+## 同步排除与新增文件纳入规则
+
+在工作区根目录创建 `.overleafignore`，按 Git 风格排除路径。例如：
 
 ```gitignore
 /notes/
@@ -84,7 +87,16 @@ codex mcp list
 *.bak
 ```
 
-Git 元数据、会话文件、常见凭据和同步状态文件始终排除。默认规则还排除常见 LaTeX 编译产物、临时文件和本地辅助文档。请在规则中添加这篇论文特有的敏感文件和本地输出。PDF 可能是插图素材，因此默认纳入，`/main.pdf` 这类编译输出可单独排除。
+会话、常见凭据、Git 元数据和同步状态始终排除。默认规则也排除常见编译产物、临时文件和本地辅助文档。PDF 默认可作为论文素材，`/main.pdf` 这类本地输出可单独排除。
+
+需要限制网页同步纳入的新文件时，创建 `.overleafinclude`。正向模式纳入本地新增文件，`!` 模式撤销纳入。空文件表示暂停纳入全部本地新增文件。已存在于远端或 Base 的受管文件仍可同步，硬性保护和 `.overleafignore` 优先生效。未纳入的本地新增文件在 `unlisted_local_files` 中列出。
+
+```gitignore
+/chapters/
+/figures/**/*.pdf
+/bibliography.bib
+!/chapters/drafts/
+```
 
 ## 本地 LaTeX 工具与其他模式
 
@@ -97,7 +109,7 @@ Git 元数据、会话文件、常见凭据和同步状态文件始终排除。�
 | Overleaf Premium Git | `pull_from_overleaf`、`push_to_overleaf`、`overleaf_status` |
 | 手动 ZIP 导入与导出 | `import_overleaf_zip`、`export_overleaf_zip` |
 
-可用 `detect_capabilities` 检查本机的 LaTeX 工具。只配置本地工作区也可以使用文件工具和静态检查。手动 ZIP 导入会解包到工作区，三方冲突检查适用于 `sync_*`。
+可用 `detect_capabilities` 检查本机的 LaTeX 工具。只配置本地工作区也可以使用文件工具和静态检查。手动 ZIP 导入跳过受保护路径，已有不同内容的文件需要显式传入 `overwrite=true`。Premium Git 会核对上游的 fetch 和 push URL，再暂存合格文件。已提交但未推送的改动可以重试。需要查询实时上游状态时，可调用 `overleaf_status(refresh=true)`。
 
 ### 环境变量
 
@@ -131,7 +143,16 @@ uv run pytest
 uv run ruff check .
 ```
 
-安装 `latexindent`、`chktex` 和 `latexmk` 可运行相应的集成测试。自动化测试使用本地样例和模拟的 Overleaf 响应，云端验收单独进行。
+安装 `latexindent`、`chktex` 和 `latexmk` 可运行相应的集成测试。日常测试使用本地样例和模拟的 Overleaf 响应。可以在已知的独立测试项目上运行可选的 Cloud 回归。项目名称须有 `MCP Cloud Sync Smoke ` 前缀，运行前请给出该测试项目的实际 ID 和全名。
+
+```bash
+OVERLEAF_CLOUD_TEST_PROJECT_ID='独立测试项目的 24 位 ID' \
+OVERLEAF_CLOUD_TEST_PROJECT_NAME='MCP Cloud Sync Smoke 独立测试项目名称' \
+OVERLEAF_CLOUD_TEST_COOKIE='/absolute/path/to/.olauth' \
+uv run pytest -q -s tests/tools/test_overleaf_cloud.py
+```
+
+测试会核对编辑器返回的项目 ID 和名称，只写入该次运行生成的测试文件。
 
 ## 上游与许可
 

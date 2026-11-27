@@ -7,6 +7,7 @@ import json
 import re
 import stat
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
@@ -25,18 +26,26 @@ from overleaf_mcp.tools.sync_files import (
     local_file,
     local_snapshot,
     local_target,
-    path_key,
+    namespace_conflicts,
     path_parts,
     read_regular,
+    sha256,
     zip_snapshot,
 )
 from overleaf_mcp.types import ToolResult, fail, ok
 
-SyncAction = Literal["status", "diff", "pull", "push", "project", "verify"]
+SyncAction = Literal["status", "diff", "pull", "push", "project", "verify", "resolve"]
 _STATE_VERSION = 1
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _TEXT_DIFF_BYTES = 128 * 1024
 _TEXT_DIFF_LIMIT = 12000
+
+
+@dataclass(frozen=True)
+class ConflictResolution:
+    keep: Literal["local", "remote"]
+    expected_local_sha256: str
+    expected_remote_sha256: str
 
 
 class SyncState:
@@ -208,25 +217,6 @@ def _change(base: str | None, local: str | None, remote: str | None) -> str:
     return "conflict"
 
 
-def _namespace_conflicts(local: Snapshot, remote: Snapshot) -> list[dict]:
-    conflicts = []
-    remote_keys = {path_key(path): path for path in remote.layout}
-    for path, local_kind in sorted(local.layout.items()):
-        other = remote_keys.get(path_key(path))
-        if other is None:
-            continue
-        remote_kind = remote.layout[other]
-        if path != other or local_kind != remote_kind:
-            conflicts.append({
-                "path": path,
-                "remote_path": other,
-                "local_kind": local_kind,
-                "remote_kind": remote_kind,
-                "state": "path_conflict",
-            })
-    return conflicts
-
-
 def _entry(path: str, base: dict[str, str], local: Snapshot, remote: Snapshot) -> dict:
     base_hash = base.get(path)
     local_hash = _digest(local.files.get(path))
@@ -280,6 +270,39 @@ def _planned_folders(operations: list[dict], folders: dict[str, str]) -> list[st
     return sorted(missing, key=lambda path: (path.count("/"), path))
 
 
+def _plan_id(
+    root: Path,
+    data: dict,
+    base: dict[str, str],
+    rules: IgnoreRules,
+    local: Snapshot,
+    remote: Snapshot,
+    folders: dict[str, str],
+) -> str:
+    # Hash only canonical inputs, independent of the dry-run flag and diff formatting.
+    material = {
+        "format": 1,
+        "root": str(root),
+        "project_id": data["project_id"],
+        "action": data["action"],
+        "paths": data["paths"],
+        "base": base,
+        "local_layout": local.layout,
+        "remote_layout": remote.layout,
+        "files": data["files"],
+        "operations": data["operations"],
+        "folders": folders,
+        "folders_to_create": data["folders_to_create"],
+        "rules": rules.fingerprint,
+    }
+    return sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode())
+
+
+def _check_policy(root: Path, cookie_path: str | None, rules: IgnoreRules) -> None:
+    if IgnoreRules(root, cookie_path).fingerprint != rules.fingerprint:
+        raise SyncError("sync rules changed since planning")
+
+
 def _check_local(root: Path, path: str, expected: ProjectFile | None) -> None:
     if _digest(local_file(root, path)) != _digest(expected):
         raise SyncError(f"local file changed since planning: {path}")
@@ -308,6 +331,7 @@ def _apply(
     folders: dict[str, str],
     data: dict,
 ) -> ToolResult[dict]:
+    _check_policy(root, cookie_path, rules)
     for entry in data["files"]:
         if entry["state"] == "equal":
             if entry["local_sha256"] is None:
@@ -318,29 +342,48 @@ def _apply(
 
     data["completed"] = []
     pull_snapshot = None
+    next_folder_id = None
+    next_folder_error = None
     path = None
+    operations = data["operations"]
     try:
-        for operation in data["operations"]:
+        for index, operation in enumerate(operations):
             path = operation["path"]
             direction = operation["state"]
             planned_local = local.files.get(path)
-            if rules.ignored(path) or IgnoreRules(root, cookie_path).ignored(path):
-                raise SyncError("ignore rules changed since planning")
+            _check_policy(root, cookie_path, rules)
             if direction == "push":
-                parent = "/".join(path_parts(path)[:-1])
-                if parent not in folders:
-                    _check_local(root, path, planned_local)
-                    _same_remote(previous, remote.snapshot(), data)
-                folder_id = remote.ensure_parent(path, folders)
-                current = remote.snapshot()
-                _same_remote(previous, current, data)
+                if next_folder_error is not None:
+                    raise next_folder_error
+                if next_folder_id is None:
+                    parent = "/".join(path_parts(path)[:-1])
+                    if parent not in folders:
+                        _check_local(root, path, planned_local)
+                        _same_remote(previous, remote.snapshot(), data)
+                    folder_id = remote.ensure_parent(path, folders)
+                    current = remote.snapshot()
+                    _same_remote(previous, current, data)
+                else:
+                    folder_id, current = next_folder_id, previous
+                    next_folder_id = None
                 if current.layout.get(path) == "directory":
                     raise SyncError(f"remote target became a directory: {path}")
                 _check_local(root, path, planned_local)
-                if IgnoreRules(root, cookie_path).ignored(path):
-                    raise SyncError("ignore rules changed before upload")
+                _check_policy(root, cookie_path, rules)
 
                 remote.upload(path, planned_local, folder_id)
+
+                # For an existing next parent, resolve its ID before fetching this
+                # read-back. The same fresh ZIP can then guard the next upload.
+                if index + 1 < len(operations):
+                    upcoming = operations[index + 1]["path"]
+                    parent = "/".join(path_parts(upcoming)[:-1])
+                    if parent in folders:
+                        try:
+                            next_folder_id = remote.ensure_parent(upcoming, folders)
+                        except (SyncError, OSError) as err:
+                            # Finish verifying the upload already sent before stopping.
+                            next_folder_error = err
                 verified = remote.snapshot()
                 if _digest(verified.files.get(path)) != planned_local.digest:
                     data["verification_failed"] = _entry(path, base, local, verified)
@@ -355,6 +398,7 @@ def _apply(
                 _check_local(root, path, planned_local)
 
                 def check() -> None:
+                    _check_policy(root, cookie_path, rules)
                     _check_local(root, path, planned_local)
 
                 target = local_target(root, path, create_parents=True)
@@ -372,10 +416,10 @@ def _apply(
         path = None
         if pull_snapshot is not None and not folders:
             _same_remote(previous, remote.snapshot(), data)
-        latest_local = local_snapshot(root, rules)
+        latest_local = local_snapshot(root, rules, tracked=base.keys() | previous.files.keys())
         data["consistent"] = (
             latest_local.hashes() == previous.hashes()
-            and not _namespace_conflicts(latest_local, previous)
+            and not namespace_conflicts(latest_local, previous)
         )
     except (SyncError, OSError) as err:
         data["stopped_at"] = path
@@ -393,16 +437,37 @@ def sync(
     action: SyncAction,
     *,
     dry_run: bool | None = None,
+    expected_plan_id: str | None = None,
     path: str | None = None,
+    paths: list[str] | None = None,
+    resolution: ConflictResolution | None = None,
 ) -> ToolResult[dict]:
     if not isinstance(project_id, str) or not olsync.valid_project_id(project_id):
         return fail("OVERLEAF_PROJECT_ID must be a 24-character lowercase hexadecimal Project ID")
     root = root.resolve()
     state = SyncState(root, project_id)
+    sync_action = action in {"pull", "push", "project", "resolve"}
     if dry_run is None:
-        dry_run = action in {"push", "project"}
-    writing = action in {"pull", "push", "project"} and not dry_run
+        dry_run = sync_action
+    writing = sync_action and not dry_run
+    if writing and not (expected_plan_id and _SHA256.fullmatch(expected_plan_id)):
+        return fail(
+            "expected_plan_id from a dry-run is required",
+            "Preview with dry_run=true and pass its plan_id to the same tool.",
+        )
     try:
+        selected = sorted(set(paths)) if paths is not None else None
+        if selected == []:
+            return fail("paths must contain at least one project-relative file path")
+        for name in selected or ():
+            path_parts(name)
+        if action == "resolve" and (
+            selected is None or len(selected) != 1 or resolution is None
+            or resolution.keep not in {"local", "remote"}
+            or not _SHA256.fullmatch(resolution.expected_local_sha256)
+            or not _SHA256.fullmatch(resolution.expected_remote_sha256)
+        ):
+            return fail("resolving needs one path, a side to keep, and both expected SHA-256 hashes")
         state.load()
         auth = olsync._load_auth(cookie_path, root)
         if not auth.ok:
@@ -410,17 +475,21 @@ def sync(
         with state.lock() if writing else nullcontext():
             base = state.load()
             rules = IgnoreRules(root, cookie_path)
-            if path is not None and rules.ignored(path):
+            if (path is not None and rules.ignored(path)) or any(
+                rules.ignored(name) for name in selected or ()
+            ):
                 return fail("path is excluded from sync")
-            local = local_snapshot(root, rules)
             with olsync.open_session(auth.data) as session:
                 remote = RemoteProject(session, project_id, rules)
                 snapshot = remote.snapshot()
-                paths = sorted({
+                local = local_snapshot(root, rules, tracked=base.keys() | snapshot.files.keys())
+                managed = {
                     name for name in base.keys() | local.files.keys() | snapshot.files.keys()
                     if not rules.ignored(name)
-                })
-                entries = [_entry(name, base, local, snapshot) for name in paths]
+                }
+                if selected is not None and not managed.issuperset(selected):
+                    return fail("some selected paths are not managed", "Check sync_status first.")
+                entries = [_entry(name, base, local, snapshot) for name in (selected or sorted(managed))]
                 directions = {
                     "status": {"pull", "push"},
                     "project": {"pull", "push"},
@@ -431,6 +500,27 @@ def sync(
                     entry for direction in ("pull", "push") if direction in directions
                     for entry in entries if entry["state"] == direction
                 ]
+                resolution_diff = None
+                if action == "resolve" and resolution is not None:
+                    entry = entries[0]
+                    name = entry["path"]
+                    resolution_diff = {
+                        **entry, **_text_diff(name, local.files.get(name), snapshot.files.get(name)),
+                        "keep": resolution.keep,
+                    }
+                    if (
+                        entry["state"] != "conflict"
+                        or entry["local_sha256"] != resolution.expected_local_sha256
+                        or entry["remote_sha256"] != resolution.expected_remote_sha256
+                    ):
+                        return ToolResult(
+                            ok=False, error="the reviewed two-sided conflict no longer matches",
+                            data={"project_id": project_id, "resolution": resolution_diff},
+                            suggestion="Read sync_diff for this file again.",
+                        )
+                    direction = "push" if resolution.keep == "local" else "pull"
+                    operations = [{**entry, "state": direction}]
+
                 folders = {}
                 wants_push = any(entry["state"] == "push" for entry in operations)
                 folder_error = None
@@ -441,10 +531,10 @@ def sync(
                             snapshot.add(folder, "directory")
                     except SyncError as err:
                         folder_error = str(err)
-                conflicts = _namespace_conflicts(local, snapshot)
+                conflicts = namespace_conflicts(local, snapshot, selected)
                 for entry in entries:
                     name = entry["path"]
-                    if entry["state"] != "conflict":
+                    if entry["state"] != "conflict" or resolution_diff is not None:
                         continue
                     conflicts.append({
                         **entry, **_text_diff(name, local.files.get(name), snapshot.files.get(name))
@@ -453,6 +543,7 @@ def sync(
                     "project_id": project_id,
                     "action": action,
                     "dry_run": dry_run,
+                    "paths": selected,
                     "files": entries,
                     "operations": operations,
                     "folders_to_create": (
@@ -463,9 +554,19 @@ def sync(
                         name for name, kind in snapshot.layout.items() if kind == "directory"
                     ),
                     "conflicts": conflicts,
+                    "unlisted_local_files": local.unlisted,
                     "held_deletions": [entry for entry in entries if entry["state"] == "deletion_held"],
-                    "consistent": not conflicts and all(entry["state"] == "equal" for entry in entries),
+                    "consistent": not conflicts and local.hashes() == snapshot.hashes(),
                 }
+                if resolution_diff is not None:
+                    data["resolution"] = resolution_diff
+                if sync_action:
+                    data["plan_id"] = _plan_id(root, data, base, rules, local, snapshot, folders)
+                if writing and data["plan_id"] != expected_plan_id:
+                    return ToolResult(
+                        ok=False, data=data, error="sync plan changed since preview",
+                        suggestion="Run a new dry-run and review it before applying.",
+                    )
                 if action == "diff":
                     data["files"] = [
                         {**entry, **_text_diff(name, local.files.get(name), snapshot.files.get(name))}
