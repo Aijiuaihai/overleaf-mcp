@@ -34,6 +34,12 @@ def test_local_mode_has_base_tools_and_zip_but_not_sync(tmp_path: Path):
         "olsync_push",
         "olsync_list_projects",
         "olsync_login_instructions",
+        "sync_status",
+        "sync_diff",
+        "sync_pull",
+        "sync_push",
+        "sync_project",
+        "sync_verify",
     }
     assert expected.issubset(set(tool_names))
     # Git sync tools must NOT be present in local mode
@@ -55,3 +61,38 @@ def test_synced_mode_exposes_sync_tools(tmp_path: Path):
     # ZIP bridge still present in synced mode
     assert "import_overleaf_zip" in tool_names
     assert "export_overleaf_zip" in tool_names
+
+
+async def test_sync_mcp_routes_dry_run_and_bound_project(tmp_path, monkeypatch):
+    from overleaf_mcp import server as server_module
+    from overleaf_mcp.types import ok
+
+    project_id = "1" * 24
+    calls = []
+
+    def sync(root, bound_id, cookie, action, *, dry_run, path):
+        calls.append((root, bound_id, cookie, action, dry_run, path))
+        return ok({"action": action})
+
+    monkeypatch.setattr(server_module, "sync", sync)
+    server, _, _ = build_server({
+        "OVERLEAF_PROJECT_ROOT": str(tmp_path),
+        "OVERLEAF_PROJECT_ID": project_id,
+        "OVERLEAF_OLS_COOKIE": "/tmp/overleaf-test-cookie",
+    })
+    await server.call_tool("sync_push", {})
+    await server.call_tool("sync_pull", {"dry_run": True})
+    await server.call_tool("sync_status", {})
+    await server.call_tool("sync_diff", {"path": "chapters/intro.tex"})
+    await server.call_tool("sync_project", {"dry_run": False})
+    await server.call_tool("sync_verify", {})
+    await server.call_tool("olsync_push", {"project_name": "Different project", "dry_run": False})
+    assert all(call[:3] == (tmp_path, project_id, "/tmp/overleaf-test-cookie") for call in calls)
+    assert [call[3:] for call in calls] == [
+        ("push", True, None),
+        ("pull", True, None),
+        ("status", False, None),
+        ("diff", False, "chapters/intro.tex"),
+        ("project", False, None),
+        ("verify", False, None),
+    ]

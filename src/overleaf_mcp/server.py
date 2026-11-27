@@ -25,9 +25,11 @@ from overleaf_mcp.tools.olsync import (
     olsync_pull as _olsync_pull,
     olsync_push as _olsync_push,
 )
+from overleaf_mcp.tools.project_sync import SyncAction, sync
 from overleaf_mcp.tools.structure import get_project_structure as _get_project_structure
 from overleaf_mcp.tools.zip_bridge import export_overleaf_zip as _export_zip
 from overleaf_mcp.tools.zip_bridge import import_overleaf_zip as _import_zip
+from overleaf_mcp.types import fail
 
 
 class ConfigError(RuntimeError):
@@ -153,7 +155,7 @@ def build_server(env: Mapping[str, str]) -> tuple[FastMCP, Config, list[str]]:
     @_register("export_overleaf_zip", "Zip the project root for upload back to Overleaf.")
     def _t_export_zip(out_path: str) -> dict:
         from pathlib import Path as _P
-        return _export_zip(config.project_root, _P(out_path)).model_dump()
+        return _export_zip(config.project_root, _P(out_path), config.ols_cookie_path).model_dump()
 
     # Git sync — only when configured
     if config.mode == "synced" and config.git_url and config.git_token:
@@ -172,30 +174,69 @@ def build_server(env: Mapping[str, str]) -> tuple[FastMCP, Config, list[str]]:
         def _t_status() -> dict:
             return _overleaf_status(config.project_root).model_dump()
 
-    # overleaf-sync bridge — always registered; returns install-hint if `ols` missing.
-    # Gives free-tier users bi-directional sync with their existing Overleaf project.
+    def _sync(action: SyncAction, *, dry_run: bool = False, path: str | None = None) -> dict:
+        return sync(
+            config.project_root, config.ols_project_id, config.ols_cookie_path,
+            action, dry_run=dry_run, path=path,
+        ).model_dump()
+
+    @_register("sync_status", "Show Base, Local and Remote SHA-256 states and the sync plan.")
+    def _t_sync_status() -> dict:
+        return _sync("status")
+
+    @_register("sync_diff", "Show unified text diffs and SHA-256 differences for managed files.")
+    def _t_sync_diff(path: str | None = None) -> dict:
+        return _sync("diff", path=path)
+
+    @_register("sync_pull", "Pull remote changes with three-way conflict checks.")
+    def _t_sync_pull(dry_run: bool = False) -> dict:
+        return _sync("pull", dry_run=dry_run)
+
+    @_register("sync_push", "Plan or apply incremental uploads and verify them by reading back.")
+    def _t_sync_push(dry_run: bool = True) -> dict:
+        return _sync("push", dry_run=dry_run)
+
+    @_register("sync_project", "Plan or apply safe two-way sync without deleting files.")
+    def _t_sync_project(dry_run: bool = True) -> dict:
+        return _sync("project", dry_run=dry_run)
+
+    @_register("sync_verify", "Verify local and remote managed bytes by SHA-256.")
+    def _t_sync_verify() -> dict:
+        return _sync("verify")
+
+    # Existing callers can use the legacy names with the same guarded implementation.
     @_register(
         "olsync_pull",
-        "Pull the remote Overleaf project into project_root via overleaf-sync (free-tier).",
+        "Pull remote changes into project_root (legacy alias for sync_pull).",
     )
-    def _t_olsync_pull(project_name: str | None = None) -> dict:
+    def _t_olsync_pull(project_name: str | None = None, dry_run: bool = False) -> dict:
+        if config.ols_project_id:
+            if project_name and project_name != config.ols_project_name:
+                return fail("project_name cannot override the configured Project ID").model_dump()
+            return _sync("pull", dry_run=dry_run)
         name = project_name or config.ols_project_name
         return _olsync_pull(
             config.project_root,
             project_name=name,
             cookie_path=config.ols_cookie_path,
+            dry_run=dry_run,
         ).model_dump()
 
     @_register(
         "olsync_push",
-        "Push local project_root changes to Overleaf via overleaf-sync (free-tier).",
+        "Plan or push local changes to Overleaf (legacy alias for sync_push).",
     )
-    def _t_olsync_push(project_name: str | None = None) -> dict:
+    def _t_olsync_push(project_name: str | None = None, dry_run: bool = True) -> dict:
+        if config.ols_project_id:
+            if project_name and project_name != config.ols_project_name:
+                return fail("project_name cannot override the configured Project ID").model_dump()
+            return _sync("push", dry_run=dry_run)
         name = project_name or config.ols_project_name
         return _olsync_push(
             config.project_root,
             project_name=name,
             cookie_path=config.ols_cookie_path,
+            dry_run=dry_run,
         ).model_dump()
 
     @_register(

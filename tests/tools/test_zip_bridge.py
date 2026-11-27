@@ -71,3 +71,20 @@ def test_export_excludes_git_build_and_venv(tmp_path: Path):
     assert not any(n.startswith(".git/") for n in names)
     assert not any(n.startswith(".build/") for n in names)
     assert not any(n.startswith(".venv/") for n in names)
+
+
+def test_export_excludes_cookie_ignore_and_linked_files(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    cookie = root / "session.data"
+    cookie.write_bytes(b"private")
+    (root / ".olauth").write_bytes(b"private")
+    (root / "link.tex").symlink_to(cookie)
+    (root / "notes.md").write_text("local")
+    (root / ".overleafignore").write_text("notes.md\n!session.data\n")
+    (root / "main.tex").write_text("paper")
+    output = root / "export.zip"
+    output.write_bytes(b"old export")
+    assert export_overleaf_zip(root, output, str(cookie)).ok
+    with zipfile.ZipFile(output) as archive:
+        assert archive.namelist() == ["main.tex"]

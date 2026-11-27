@@ -49,3 +49,17 @@ def test_format_file_modifies_disk(
     target.write_text(_messy())
     r = format_file(tmp_path, "m.tex")
     assert r.ok is True
+
+
+def test_format_file_refuses_empty_formatter_output(tmp_path, monkeypatch):
+    from overleaf_mcp.tools import format as formatter
+    from overleaf_mcp.types import ok
+
+    target = tmp_path / "m.tex"
+    original = _messy()
+    target.write_text(original)
+    monkeypatch.setattr(formatter, "_ensure_latexindent", lambda: ok(True))
+    monkeypatch.setattr(formatter, "_run_latexindent", lambda _: "")
+    result = format_file(tmp_path, target.name)
+    assert not result.ok
+    assert target.read_text() == original

@@ -15,3 +15,6 @@ htmlcov/
 *.log
 !tests/fixtures/logs/*.log
 .DS_Store
+.olauth
+.olauth.*
+.overleaf-sync/

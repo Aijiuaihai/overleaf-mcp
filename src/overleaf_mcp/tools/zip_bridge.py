@@ -1,12 +1,10 @@
 """Bidirectional ZIP bridge for Overleaf free-tier round-trip."""
-import os
 import zipfile
 from pathlib import Path
 from typing import Any
 
+from overleaf_mcp.tools.sync_files import IgnoreRules, SyncError, local_snapshot
 from overleaf_mcp.types import ToolResult, fail, ok
-
-_EXCLUDE_DIRS = {".git", ".build", "node_modules", "__pycache__", ".venv"}
 
 
 def _is_inside(root: Path, candidate: Path) -> bool:
@@ -51,20 +49,18 @@ def import_overleaf_zip(
 
 
 def export_overleaf_zip(
-    project_root: Path, out_path: Path
+    project_root: Path, out_path: Path, cookie_path: str | None = None
 ) -> ToolResult[dict[str, Any]]:
-    abs_root = Path(project_root).resolve()
+    root = project_root.resolve()
     entries = 0
     try:
+        snapshot = local_snapshot(root, IgnoreRules(root, cookie_path))
+        output = out_path.resolve()
         with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for dirpath, dirnames, filenames in os.walk(abs_root):
-                dirnames[:] = [d for d in dirnames if d not in _EXCLUDE_DIRS]
-                for name in filenames:
-                    abs_path = Path(dirpath) / name
-                    rel = str(abs_path.relative_to(abs_root).as_posix())
-                    zf.write(abs_path, rel)
+            for path, file in snapshot.files.items():
+                if root / path != output:
+                    zf.writestr(path, file.content)
                     entries += 1
-        size = out_path.stat().st_size
-        return ok({"bytes": size, "entries": entries})
-    except OSError as err:
+        return ok({"bytes": out_path.stat().st_size, "entries": entries})
+    except (OSError, SyncError) as err:
         return fail(f"export failed: {err}")

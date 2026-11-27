@@ -28,8 +28,9 @@ classifiers = [
     "Topic :: Text Processing :: Markup :: LaTeX",
 ]
 dependencies = [
+    "filelock>=3.16",
+    "pathspec>=0.12",
     "mcp>=1.0.0",
-    "overleaf-sync>=1.2.0",
     "pydantic>=2.6",
     "python-socketio[asyncio-client]>=5.11",
     "requests>=2.31",
@@ -45,6 +46,7 @@ Issues = "https://github.com/ghostiee-11/overleaf-mcp/issues"
 overleaf-latex-mcp = "overleaf_mcp.__main__:main"
 
 [project.optional-dependencies]
+login = ["overleaf-sync>=1.2.0"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",

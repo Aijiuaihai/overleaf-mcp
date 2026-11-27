@@ -1,430 +1,138 @@
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ghostiee-11/overleaf-mcp/main/docs/hero.png" alt="overleaf-mcp. AI agents for your LaTeX on Overleaf" width="100%">
-</p>
+# Overleaf MCP
 
-<p align="center">
-  <a href="#install"><img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776ab?logo=python&logoColor=white&labelColor=2d3748"></a>
-  <a href="#tools"><img alt="MCP tools" src="https://img.shields.io/badge/MCP%20tools-24-7b8cff?labelColor=2d3748"></a>
-  <a href="#development"><img alt="Tests: 81 passing" src="https://img.shields.io/badge/tests-81%20passing-4dd0ff?labelColor=2d3748"></a>
-  <a href="#license"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green?labelColor=2d3748"></a>
-  <img alt="Platforms" src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-777?labelColor=2d3748">
-</p>
+用于本地编辑、检查和同步 LaTeX 工程的 MCP 服务。Codex 或其他支持 stdio 的 MCP 客户端可以在本地处理论文，再把变更写回同一个 Overleaf Cloud 项目。免费账户可使用网页会话按固定 ID 更新现有项目，沿用该项目的分享链接和协作关系。
 
-<p align="center">
-  <b>Give any MCP-capable AI agent the power to read, understand, draft, lint, format, fix, compile, and sync your LaTeX work on Overleaf. Free tier included.</b>
-</p>
+本 fork 在上游的 LaTeX 检查、格式化和编译工具之上，增加了多级目录同步、SHA-256 三方比较、冲突阻断、上传回读和失败重试。
 
----
+## 快速开始
 
-## What it does
+需要 Python 3.11+、`uv` 和有权访问目标项目的 Overleaf 账户。推送需要该项目的编辑权限。下面的命令适用于 macOS 和 Linux。
 
-An MCP server you plug into Claude Code, GitHub Copilot, Google Antigravity, or any client that speaks the MCP stdio protocol. Once connected, the agent can:
-
-- **Read and write your LaTeX project files** with path-boundary safety.
-- **Run 7 static checks** on every `.tex`: math brackets, align-column drift, figure completeness, table column match, package conflicts, heading-case consistency, dangling refs / unused labels / uncited bib entries.
-- **Format with `latexindent`**, lint with `chktex`, compile with `latexmk`. Everything gracefully degrades if the binary is not installed.
-- **Draft, rewrite, refactor, and apply templates** using the same read + write tools a human contributor would.
-- **Sync with Overleaf** in three ways: native free-tier pull and push (no Premium), the official git integration (Premium), or a manual ZIP round-trip.
-- **Translate cryptic LaTeX log output** into structured errors with one-line suggestions.
-
-It is the first MCP server that lets a free-tier Overleaf user do `pull -> edit -> push` from an AI agent in a single turn.
-
----
-
-## Demo
-
-See [docs/demo.md](docs/demo.md) for a full 7-step transcript: list projects, plant 7 deliberate bugs, agent finds 10 findings across 5 checker tools, agent autonomously fixes every one, push back to Overleaf, independently verify on the server. Every query is a real `claude -p` invocation; every output is unedited.
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ghostiee-11/overleaf-mcp/main/docs/screenshot.png" alt="overleaf-mcp running through a full pull check fix push flow" width="92%">
-</p>
-
----
-
-## Table of contents
-
-1. [Quick start](#quick-start)
-2. [Install](#install)
-3. [Configure your MCP client](#configure-your-mcp-client)
-4. [Operating modes](#operating-modes)
-5. [Tool reference](#tools)
-6. [What the agent can actually do](#what-the-agent-can-actually-do)
-7. [Architecture](#architecture)
-8. [Security](#security)
-9. [Development](#development)
-10. [Roadmap](#roadmap)
-11. [License](#license)
-
----
-
-## Quick start
-
-**60-second setup for Claude Code, free-tier Overleaf account:**
+### 1. 安装并登录
 
 ```bash
-# 1. Install this MCP server (stdio binary)
-uv tool install overleaf-latex-mcp         # or:  pipx install overleaf-latex-mcp
-
-# 2. Install overleaf-sync (used ONLY for the browser login, not for sync)
-uv tool install overleaf-sync              # or:  pipx install overleaf-sync
-
-# 3. Log into Overleaf once (opens a browser, stores ./.olauth in the project dir)
-mkdir -p ~/tex/my-project && cd ~/tex/my-project
-ols login
-
-# 4. Register the MCP in Claude Code
-claude mcp add overleaf \
-  --env OVERLEAF_PROJECT_ROOT="$HOME/tex/my-project" \
-  --env OVERLEAF_PROJECT_NAME="My Real Project" \
-  -- overleaf-latex-mcp
-```
-
-Now in any Claude Code chat:
-
-> *"Use the overleaf MCP. Pull my project, run every check, fix what you can, then push back."*
-
-The agent calls `olsync_pull`, then the static checkers, then `write_tex_file` with fixes, then `olsync_push`. Your Overleaf project updates in place. Same URL. Collaborators see the change.
-
----
-
-## Install
-
-### The MCP server itself
-
-| Method | Command |
-|---|---|
-| **Run without installing** (recommended) | `uvx overleaf-latex-mcp` |
-| Install globally with uv | `uv tool install overleaf-latex-mcp` |
-| Install globally with pipx | `pipx install overleaf-latex-mcp` |
-| From source | `git clone <this-repo> && cd overleaf-mcp && uv sync && uv run overleaf-latex-mcp` |
-
-**Requires Python 3.11+.** No runtime deps beyond the `mcp` SDK, `pydantic`, `requests`, `websockets`, and `overleaf-sync` (used only for its browser login helper).
-
-### Optional LaTeX tools
-
-Each unlocks a set of MCP tools. Missing ones are reported via `detect_capabilities` and return install hints when called; the server never refuses to start.
-
-| Tool | Unlocks | macOS | Debian / Ubuntu | Windows |
-|---|---|---|---|---|
-| `latexindent` | `format_file`, `format_snippet`, `check_formatting` | `brew install latexindent` | `apt install texlive-extra-utils` | bundled with MikTeX / TeX Live |
-| `chktex` | `lint_file` | `brew install chktex` | `apt install chktex` | bundled |
-| `latexmk` | `compile` | `brew install --cask mactex` | `apt install latexmk` | bundled |
-| `overleaf-sync` | `olsync_*` (needed **only** for the one-time browser login) | `uv tool install overleaf-sync` | `uv tool install overleaf-sync` | `pipx install overleaf-sync` |
-
-The static checks (`check_math`, `check_figures`, `check_packages`, etc.) are pure Python and work with no external deps.
-
----
-
-## Configure your MCP client
-
-### Claude Code
-
-Run once on the CLI:
-
-```bash
-claude mcp add overleaf \
-  --env OVERLEAF_PROJECT_ROOT=/absolute/path/to/project \
-  --env OVERLEAF_PROJECT_NAME="My Thesis" \
-  -- overleaf-latex-mcp
-```
-
-or add to `~/.claude.json` by hand:
-
-```json
-{
-  "mcpServers": {
-    "overleaf": {
-      "command": "overleaf-latex-mcp",
-      "env": {
-        "OVERLEAF_PROJECT_ROOT": "/absolute/path/to/project",
-        "OVERLEAF_PROJECT_NAME": "My Thesis"
-      }
-    }
-  }
-}
-```
-
-Restart Claude Code; `claude mcp list` should show `overleaf: ✓ Connected`.
-
-### Environment variables
-
-| Variable | Required | Purpose |
-|---|---|---|
-| `OVERLEAF_PROJECT_ROOT` | **yes** | Absolute path to the local LaTeX working copy. |
-| `OVERLEAF_PROJECT_NAME` | no | Default project name for `olsync_pull` and `olsync_push`. Overridable per call. |
-| `OVERLEAF_OLS_COOKIE` | no | Custom path to the `.olauth` cookie file. Default: `$OVERLEAF_PROJECT_ROOT/.olauth`. |
-| `OVERLEAF_GIT_URL` | no | Overleaf Premium git URL (e.g. `https://git.overleaf.com/<id>`). Enables the `pull_from_overleaf` and `push_to_overleaf` tools. |
-| `OVERLEAF_GIT_TOKEN` | no | Overleaf Premium git token; paired with `OVERLEAF_GIT_URL`. |
-
-### GitHub Copilot (with MCP)
-
-Same JSON block in `.vscode/mcp.json` or the global Copilot MCP settings.
-
-### Google Antigravity and other MCP clients
-
-Any stdio-MCP client works. Adjust the config location per the client's docs; the `command` and `env` structure is standard.
-
----
-
-## Operating modes
-
-The server auto-detects which modes are available based on your env vars and installed binaries. Multiple modes can be active simultaneously.
-
-| Mode | When | Enables | How it works |
-|---|---|---|---|
-| **Local** | always (requires `OVERLEAF_PROJECT_ROOT`) | file I/O, all static checks, format / lint / compile (if binaries present) | pure local operations |
-| **Free-tier sync** | `.olauth` cookie present (created by `ols login`) | `olsync_list_projects`, `olsync_pull`, `olsync_push` | downloads zips, uploads via Overleaf's own upload endpoint |
-| **Premium git** | `OVERLEAF_GIT_URL` + `OVERLEAF_GIT_TOKEN` | `pull_from_overleaf`, `push_to_overleaf`, `overleaf_status` | standard git over HTTPS with `GIT_ASKPASS` token injection |
-| **ZIP bridge** | always | `import_overleaf_zip`, `export_overleaf_zip` | manual round-trip via Overleaf's "Download Source" and "Upload Project" |
-
----
-
-## Tools
-
-**24 tools in total.** Every tool returns a uniform `{ ok, data?, error?, suggestion? }` result so the agent always gets actionable output.
-
-### File and project awareness
-
-| Tool | Purpose |
-|---|---|
-| `detect_capabilities` | Report which LaTeX binaries the server found on startup. |
-| `list_tex_files` | Enumerate all `.tex` / `.bib` / `.cls` / `.sty` in the project. |
-| `read_tex_file` | Read a file; returns content plus line count. |
-| `write_tex_file` | Atomic write (tmp then rename). Path-boundary enforced. |
-| `get_project_structure` | Detect main file, sections, bibliography, `\input` chains, custom classes. |
-
-### Static checks (no external deps)
-
-| Tool | What it catches |
-|---|---|
-| `check_math` | Unpaired `\left` / `\right`, unbalanced brackets inside math, `&` column drift in `align` / `array` / `matrix`. |
-| `check_figures` | Missing `\caption`, `\label`, `\centering`, float placement spec, oversized `\includegraphics` width. |
-| `check_table` | Column count mismatch, `\hline` placement. Understands `booktabs` rules. |
-| `suggest_table_fix` | Proposes a corrected column spec based on the widest row. |
-| `check_packages` | Duplicate `\usepackage`, known-bad combos (`subfig`+`subcaption`, bad `hyperref` order), missing-but-used commands (`\SI` without `siunitx`). |
-| `check_consistency` | Cross-file style: heading case uniformity, ASCII vs LaTeX quotes, hyphen vs en-dash in numeric ranges. |
-| `find_unused_labels_and_refs` | Dangling `\ref` / `\eqref` / `\cref`, unused `\label`, uncited bib entries. |
-
-### Formatting, linting, compile
-
-| Tool | Requires | Purpose |
-|---|---|---|
-| `format_file` | `latexindent` | Apply project's `.latexindent.yaml` (or defaults) to a file. |
-| `format_snippet` | `latexindent` | Format a string without touching disk. |
-| `check_formatting` | `latexindent` | Dry-run; returns a unified diff. |
-| `lint_file` | `chktex` | Structured warnings with line, col, code, message. |
-| `compile` | `latexmk` | Build the PDF; returns path on success or parsed errors on failure. |
-| `explain_log` | none | Pure parser: LaTeX log text into structured errors with suggestions. |
-
-### Free-tier Overleaf sync
-
-| Tool | Purpose |
-|---|---|
-| `olsync_login_instructions` | Print manual steps to run `ols login` in a fresh terminal. |
-| `olsync_list_projects` | `GET /user/projects`. Returns all projects (name, id, access level). |
-| `olsync_pull` | Download the project zip from `GET /project/{id}/download/zip` and extract into `project_root`. |
-| `olsync_push` | Overwrite files in the Overleaf project via `POST /project/{id}/upload` with `name=<filename>` body field. Top-level files only for now. |
-
-### Overleaf Premium git sync
-
-| Tool | Purpose |
-|---|---|
-| `pull_from_overleaf` | Clone (first call) or `git pull --rebase`. |
-| `push_to_overleaf` | `git add -A`, commit, push. Conflicts stop; not auto-resolved. |
-| `overleaf_status` | Branch, dirty flag, ahead/behind counts. |
-
-### ZIP bridge (manual)
-
-| Tool | Purpose |
-|---|---|
-| `import_overleaf_zip` | Unpack a zip from **Menu > Download > Source** into the project root. |
-| `export_overleaf_zip` | Zip the project for **New Project > Upload Project**. |
-
----
-
-## What the agent can actually do
-
-Static checks are one capability; the read, write, and sync tools let the agent do everything a LaTeX-savvy collaborator would: understand the project, draft content, rewrite for quality, apply templates, refactor structure, and enforce formatting.
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ghostiee-11/overleaf-mcp/main/docs/before-after.png" alt="Before and after: agent reads broken LaTeX, checks, reads, fixes, and writes a clean version" width="94%">
-</p>
-
-### 1. Understanding your project (context-gathering)
-
-The agent reads your actual document before acting. It uses:
-
-| Tool | What the agent learns |
-|---|---|
-| `get_project_structure` | Main file, every section with line numbers, bib files, `\input` chain, custom `.cls` / `.sty`. |
-| `read_tex_file` | Full text of any file. Agent picks up your voice, existing arguments, citation patterns. |
-| `list_tex_files` | What is in the project at all. |
-| `find_unused_labels_and_refs` | The label/ref graph. Agent knows which sections cross-link. |
-| `check_packages` | What packages are loaded, so suggestions match your preamble. |
-| `check_consistency` | Your established style (title case vs sentence case, dash conventions, quote style). |
-| `olsync_pull` | Pull the live state from Overleaf before starting, so context is never stale. |
-
-**Example prompts:**
-
-> *"Read my whole thesis and summarize each chapter's argument in 2 to 3 sentences. Tell me which chapters feel weak."*
-
-> *"Before I add a Methods section, tell me what notation and macros are already established in chapters 1 to 3 so the new section stays consistent."*
-
-> *"Find every claim in section 3 that sounds like it needs a citation but does not have one, and list them with surrounding context."*
-
-### 2. Drafting and rewriting content
-
-The `write_tex_file` plus `format_file` plus `check_*` tools give the agent a full draft, verify, iterate loop.
-
-**Draft new content:**
-
-> *"Write a Related Work section. Read chapters 1 and 2 first so you know what I have claimed; then cover roughly these 8 papers with about 2 sentences each: [list]. Output ready LaTeX with `\cite{}` placeholders where I need to add keys to refs.bib."*
-
-> *"Here are my notes in markdown at /path/notes.md. Convert them into chapters/method.tex matching the style and macros of my existing chapters/intro.tex."*
-
-**Rewrite for quality:**
-
-> *"Read my Abstract. Rewrite it to be 180 words, remove hedging language (may, potentially), and lead with the quantitative result."*
-
-> *"Section 4 is too long. Tighten it to 60 percent length without losing any claims. Show me the diff before writing."*
-
-**Refactor structure:**
-
-> *"My main.tex is 800 lines. Split it into `chapters/` at every `\chapter` command, wire up `\input` correctly, keep compile result identical."*
-
-> *"Rename every `sec:foo_bar` label to `sec:foo-bar` (hyphen, not underscore) and fix every corresponding `\ref` and `\cref`."*
-
-**Apply a template:**
-
-> *"Convert the entire document from `article.cls` to the ICML 2026 template (I have added `icml2026.sty` to the project). Change `\documentclass`, restructure `\author` and `\affiliation`, adjust figure and table captions to match the template, and strip packages the template provides."*
-
-### 3. Formatting at two levels
-
-**Mechanical formatting** (via `latexindent`): three tools make `latexindent` a first-class capability.
-
-| Tool | Use |
-|---|---|
-| `format_file` | Apply `latexindent` in place to one file. |
-| `format_snippet` | Format a LaTeX string without touching disk. |
-| `check_formatting` | Dry-run showing exactly what would change (unified diff). |
-
-This handles indentation inside `\begin{env}` blocks, line wrapping at your configured column width, alignment of `&` columns in `align` / `tabular` / `array`, and brace style. It respects `.latexindent.yaml` in your project root if you have one.
-
-> *"Pull my thesis from Overleaf. Run `check_formatting` on every `.tex` file and show me a summary diff. Then format them all and push back."*
-
-**Semantic formatting** (agent reads and rewrites). Works without any LaTeX binary installed.
-
-> *"Find every `tabular` that uses `\hline` and convert to `booktabs` (`\toprule` / `\midrule` / `\bottomrule`) with proper spacing."*
-
-> *"Replace every `subfig` environment with `subcaption`'s `subfigure`. Fix the `\subref{…}` calls to `\ref{…}`."*
-
-> *"Equation (4.2) is one long line. Break it into an `align*` environment with `\\` between major terms and aligned `&` at each `=` sign."*
-
-> *"Here is a 4-column TSV of my benchmark results. Turn it into a proper `tabular` with `booktabs`, right-aligned numbers, SI-unit cells for runtime, and a caption."*
-
-> *"Every figure in chapter 2 has placement `[h]`. Change to `[htbp]` and add `\centering` where missing. Insert `\FloatBarrier` before each new `\section` so floats do not drift."*
-
-### 4. Iterative compile loop
-
-When `latexmk` is installed, the agent closes a tight loop on its own:
-
-```
-write_tex_file -> compile -> if error, explain_log -> read_tex_file -> fix -> compile -> done
-```
-
-No back-and-forth with you required.
-
-### 5. Recommended one-shot formatting pass
-
-A single prompt that exploits every layer:
-
-> *"Pull my project. Run `check_consistency`, `check_figures`, `check_packages`, `find_unused_labels_and_refs`, and `check_formatting` (for every `.tex` file if `latexindent` is installed). Plan the fixes in 5 bullets before writing. Then apply all of them via `write_tex_file`: formatting changes, then style fixes, then the mechanical `format_file` pass. At the end, re-run the same checks to confirm clean. Push back to Overleaf with a short commit message."*
-
-### Honest limits
-
-- **It cannot see the rendered PDF.** Visual layout issues (widow lines, figures looking bad) need your eyes.
-- **No auto bibliography lookup.** It will mark places that need citations but will not fetch BibTeX from CrossRef on its own.
-- **No opinion on research quality.** It can tighten prose, enforce consistency, and catch defects. It will not judge your novelty.
-
----
-
-## Architecture
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ghostiee-11/overleaf-mcp/main/docs/architecture.png" alt="Architecture: AI coding agent talks to overleaf-mcp over MCP stdio; overleaf-mcp talks to Overleaf over REST and WebSocket" width="96%">
-</p>
-
-```mermaid
-flowchart LR
-    A[Claude Code / Copilot / Antigravity] -- MCP stdio --> B(overleaf-mcp server)
-    B -- 24 tools --> C{Operating mode}
-    C -- Local --> D[file I/O + 7 static checks]
-    C -- latexindent / chktex / latexmk --> E[subprocess wrappers]
-    C -- Free-tier sync --> F[/user/projects JSON<br/>/project/&lt;id&gt;/download/zip<br/>POST /project/&lt;id&gt;/upload/]
-    C -- Premium git --> G[git clone/pull/push via GIT_ASKPASS]
-    C -- ZIP bridge --> H[Overleaf UI upload/download]
-    F & G & H --> I[(your Overleaf project)]
-```
-
-### Key design choices
-
-- **Stateless between tool calls.** Every call re-reads files and re-detects project structure. Safe for concurrent agent calls and zero stale-cache bugs.
-- **Uniform `ToolResult` envelope.** `{ ok, data?, error?, suggestion? }`. The agent always gets actionable, structured output, even on failure.
-- **Graceful capability degrade.** The server boots with whatever binaries are present. Missing-tool calls return install hints, not errors.
-- **Native free-tier push.** Reverse-engineered Overleaf's current REST upload endpoint so free-tier users get true in-place sync without waiting on upstream fixes to the abandoned `overleaf-sync` websocket client.
-- **Pure-Python static checks.** No external lint dependencies. `check_math`, `check_figures`, `check_packages` and friends work on any machine.
-
----
-
-## Security
-
-- **Path-boundary enforcement.** Every path argument is resolved and checked against `OVERLEAF_PROJECT_ROOT`. Attempts to escape (`../../etc/passwd`) are rejected before any filesystem access.
-- **Atomic writes.** `write_tex_file` writes to a temp file and `os.replace`s into place. A crash mid-write cannot leave a half-written `.tex`.
-- **Token redaction.** Premium git tokens are injected via `GIT_ASKPASS`, never placed in URLs, argv, or log output. A `redact()` helper sanitizes any stderr before surfacing it.
-- **ZIP-slip protection.** `import_overleaf_zip` pre-validates every entry path before writing any files. Archives containing `../` or absolute paths are rejected whole.
-- **No `shell=True`.** All subprocess calls use argv lists with `shell=False`.
-- **Overleaf cookie never transits config.** The `.olauth` cookie is created by `ols login` (interactive browser) and lives on disk at 0600 permissions; the MCP reads it directly.
-
----
-
-## Development
-
-```bash
-git clone https://github.com/ghostiee-11/overleaf-mcp
+git clone https://github.com/Aijiuaihai/overleaf-mcp.git
 cd overleaf-mcp
-uv sync --extra dev
-uv run pytest                                 # 81 tests
-uv run ruff check .
-uv run pytest tests/golden                    # real-world corpus
+uv sync --locked --extra login
+
+repo_dir="$(pwd -P)"
+paper_dir="$HOME/tex/overleaf-paper"
+auth_dir="$HOME/.config/overleaf-mcp"
+mkdir -p "$paper_dir"
+(umask 077; mkdir -p "$auth_dir"; "$repo_dir/.venv/bin/ols" login --path "$auth_dir/.olauth")
+chmod 600 "$auth_dir/.olauth"
 ```
 
-- **Code layout:** `src/overleaf_mcp/` with one module per subsystem (`tools/`, `checks/`, `parse/`, `security/`).
-- **Testing philosophy:** Every tool has unit tests; external APIs (Overleaf, subprocess) are mocked at the boundary. A `tests/golden/` corpus of 4 real-world LaTeX projects (article, thesis, beamer, multi-file) is validated against pinned baselines so future changes cannot silently regress check accuracy.
-- **CI** runs on Python 3.11 and 3.12, plus a separate job that installs TeX Live to exercise the `latexindent` / `chktex` / `latexmk` code paths.
-- **Contributions** go through pull requests. Direct pushes to `main` are blocked by repository rulesets.
+`ols login` 打开交互式登录窗口并把会话写入 `.olauth`。已有有效会话文件时，可以用 `uv sync --locked` 安装服务，然后配置该文件的路径。请将会话文件放在论文工作区之外。
 
-Full dev setup and release process in [CONTRIBUTING.md](CONTRIBUTING.md).
+### 2. 接入 Codex
 
----
+从 Overleaf 编辑器 URL `https://www.overleaf.com/project/<id>` 复制 24 位 Project ID。保留下方命令中的引号，并替换示例 ID。首次拉取可使用空工作区。
 
-## Roadmap
+```bash
+project_id=0123456789abcdef01234567
 
-- **`olsync_push` nested folders.** Currently overwrites top-level files only; recursive folder creation is the obvious next step.
-- **`olsync_delete`.** For removing files from an Overleaf project (the REST endpoint exists; just not wired up).
-- **Diff-driven push.** Only upload files that actually changed, with a local hash cache.
-- **`check_bibliography`.** Validate BibTeX syntax, detect duplicate keys across files.
-- **`format_project`.** Run `latexindent` over every `.tex` in one shot.
-- **`fetch_bibtex`.** Pull BibTeX entries for a DOI or arXiv ID straight into `refs.bib`.
-- **PyPI.** Published as [`overleaf-latex-mcp`](https://pypi.org/project/overleaf-latex-mcp/); 
+codex mcp add overleaf \
+  --env OVERLEAF_PROJECT_ROOT="$paper_dir" \
+  --env OVERLEAF_PROJECT_ID="$project_id" \
+  --env OVERLEAF_OLS_COOKIE="$auth_dir/.olauth" \
+  -- "$repo_dir/.venv/bin/overleaf-latex-mcp"
 
----
+codex mcp list
+```
 
-## License
+在其他 stdio MCP 客户端中，将 `command` 指向同一个本地可执行文件，并设置相同的环境变量。
 
-<p align="left">
-  <img src="https://raw.githubusercontent.com/ghostiee-11/overleaf-mcp/main/docs/logo.png" alt="overleaf-mcp logo" width="120" align="right">
-</p>
+### 3. 预览、编辑与同步
 
-[MIT](LICENSE) © 2026 Aman Kumar. Free for personal and commercial use.
+1. 调用 `sync_pull(dry_run=true)` 查看首次拉取计划，再以 `dry_run=false` 执行。
+2. 在本地编辑论文、参考文献、宏包、样式和图表资源。可先运行静态检查或本地编译。
+3. 用 `sync_diff` 检查差异。调用 `sync_push` 预览上传计划，确认后以 `dry_run=false` 执行。
+4. 调用 `sync_verify` 检查本地和 Overleaf 的受管文件是否一致。两边都存在可同步改动时，用 `sync_project` 预览并执行双向计划。
 
-**This project is not affiliated with, endorsed by, or sponsored by Overleaf Ltd.** It uses Overleaf's public REST endpoints and an authenticated session cookie created by the open-source `overleaf-sync` tool. Your Overleaf account's visibility and access controls are unchanged.
+## Overleaf 同步工具
+
+| 工具 | 功能 |
+| --- | --- |
+| `sync_status` | 查看每个受管文件的 Base、Local、Remote SHA-256、同步方向、冲突和远端目录。 |
+| `sync_diff(path=None)` | 查看 Remote → Local 的统一差异。可指定一个相对路径。二进制文件通过哈希比较。 |
+| `sync_pull(dry_run=False)` | 拉取远端新增或修改的文件。传入 `dry_run=true` 可预览。 |
+| `sync_push(dry_run=True)` | 增量上传本地新增或修改的文件，按需创建多级目录，并在上传后重新下载源码核对哈希。 |
+| `sync_project(dry_run=True)` | 在一次执行中应用两个方向上互不冲突的改动。 |
+| `sync_verify` | 比较两边的受管文件列表和 SHA-256，返回 `consistent`。 |
+
+同步支持 `.tex`、`.bib`、`.sty`、`.cls` 以及图像、PDF 等二进制资源。推送只上传内容有变化的文件。预览会访问 Overleaf 获取当前状态，实际执行时会重新计算计划。
+
+`olsync_list_projects` 可查看会话可访问的项目名、ID 和权限，`olsync_login_instructions` 提供登录指引。`olsync_pull` 和 `olsync_push` 仍可调用，并使用相同的同步检查。
+
+## 冲突处理与重试
+
+首次实际同步通过计划检查后，工作区绑定到固定 Project ID。`.overleaf-sync/state.json` 保存受管文件经过核对的基准哈希（Base）。同步时会将 Base 与本地内容（Local）、远端内容（Remote）对照。
+
+- 同一路径在两边被修改成不同内容时，实际同步会返回冲突路径、三方哈希和可用的文本差异，并停止本次写入。首次同步时，两边已有的同名不同内容也按冲突处理。
+- 处理冲突时，可以先保存两个版本，再在本地或 Overleaf 确定最终内容。同步工具会保留待处理的单边删除。跨端删除和自动合并需要人工处理。
+- 上传前会复查远端状态，上传后会回读并逐文件保存已确认的哈希。如果中途失败，可根据 `completed` 和 `stopped_at` 查看进度，再预览重试。两端已经一致的文件会跳过上传。
+- 网页上传接口缺少原子的版本前置条件。最后一次复查与上传之间仍存在并发覆盖窗口。Overleaf 返回 HTTP 429 时，等待限流解除后重新查看状态再重试。
+
+## 同步排除规则
+
+在论文工作区根目录创建 `.overleafignore`，使用与 `.gitignore` 相同的通配规则。例如，可以排除以下路径。
+
+```gitignore
+/notes/
+/main.pdf
+*.bak
+```
+
+Git 元数据、会话文件、常见凭据和同步状态文件始终排除。默认规则还排除常见 LaTeX 编译产物、临时文件和本地辅助文档。请在规则中添加这篇论文特有的敏感文件和本地输出。PDF 可能是插图素材，因此默认纳入，`/main.pdf` 这类编译输出可单独排除。
+
+## 本地 LaTeX 工具与其他模式
+
+| 场景 | 工具 |
+| --- | --- |
+| 项目结构与文件编辑 | `get_project_structure`、`list_tex_files`、`read_tex_file`、`write_tex_file` |
+| 静态检查 | `check_math`、`check_figures`、`check_table`、`suggest_table_fix`、`check_packages`、`check_consistency`、`find_unused_labels_and_refs` |
+| 格式化 | `format_file`、`format_snippet`、`check_formatting`，需要 `latexindent` |
+| Lint 与本地编译 | `lint_file` 需要 `chktex`，`compile` 需要 `latexmk`，`explain_log` 将 LaTeX 日志解析成结构化结果 |
+| Overleaf Premium Git | `pull_from_overleaf`、`push_to_overleaf`、`overleaf_status` |
+| 手动 ZIP 导入与导出 | `import_overleaf_zip`、`export_overleaf_zip` |
+
+可用 `detect_capabilities` 检查本机的 LaTeX 工具。只配置本地工作区也可以使用文件工具和静态检查。手动 ZIP 导入会解包到工作区，三方冲突检查适用于 `sync_*`。
+
+### 环境变量
+
+| 变量 | 用途 |
+| --- | --- |
+| `OVERLEAF_PROJECT_ROOT` | 必填，已存在的本地工作区绝对路径。 |
+| `OVERLEAF_PROJECT_ID` | `sync_*` 所需的 Overleaf Project ID。 |
+| `OVERLEAF_OLS_COOKIE` | 会话文件路径。默认读取工作区中的 `.olauth`。 |
+| `OVERLEAF_PROJECT_NAME` | 旧版 `olsync_pull` / `olsync_push` 的名称回退配置。同名项目会导致停止。 |
+| `OVERLEAF_GIT_URL` / `OVERLEAF_GIT_TOKEN` | 同时配置时启用 Premium Git 工具。 |
+
+## Overleaf Cloud 真机验收
+
+在独立测试项目中完成了以下验收。远端改动通过单独的已认证编辑器会话提交。
+
+| 场景 | 实测结果 |
+| --- | --- |
+| 下载、嵌套上传与回读 | 下载 `main.tex`，创建三层目录，上传嵌套的 `.tex` 和 `.png`。重新下载 ZIP 后核对 SHA-256，更新已有文档后再次通过 `sync_verify`。 |
+| 增量与双向同步 | 无改动重跑上传 0 个文件。双向预览保持两边原样，执行时完成一次拉取和一次上传。 |
+| 同一文件出现两端改动 | 返回三方哈希和行级差异。push、pull 和双向同步均停止，重新下载确认两边改动仍在。 |
+| 推送进行中发生远端编辑 | 独立会话在规划后修改云端文件，上传前复查发现哈希变化并停止。 |
+| 删除、排除规则与部分失败 | 本地删除被挂起。重新下载的远端 ZIP 确认排除了测试凭据、忽略的文档和编译产物。在客户端注入第二个文件的上传失败后，重试仅上传待完成的文件。 |
+
+最终 `sync_verify` 确认 9 个受管文件一致。真机验收针对 Overleaf Cloud。同步使用 Overleaf 网页编辑器的内部接口，服务端接口变更可能影响兼容性。
+
+## 开发
+
+```bash
+uv sync --locked --extra dev
+uv run pytest
+uv run ruff check .
+```
+
+安装 `latexindent`、`chktex` 和 `latexmk` 可运行相应的集成测试。自动化测试使用本地样例和模拟的 Overleaf 响应，云端验收单独进行。
+
+## 上游与许可
+
+本项目 fork 自 [ghostiee-11/overleaf-mcp](https://github.com/ghostiee-11/overleaf-mcp)。上游功能演示见 [docs/demo.md](docs/demo.md)，项目采用 [MIT 许可证](LICENSE)。本项目独立于 Overleaf Ltd.。

@@ -16,6 +16,7 @@ class Config:
     git_token: str | None
     ols_project_name: str | None
     ols_cookie_path: str | None
+    ols_project_id: str | None = None
 
 
 def load_config(env: Mapping[str, str]) -> ToolResult[Config]:
@@ -41,5 +42,6 @@ def load_config(env: Mapping[str, str]) -> ToolResult[Config]:
             git_token=git_token,
             ols_project_name=ols_project_name,
             ols_cookie_path=ols_cookie_path,
+            ols_project_id=env.get("OVERLEAF_PROJECT_ID") or None,
         )
     )

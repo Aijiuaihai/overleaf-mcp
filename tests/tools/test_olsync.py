@@ -1,9 +1,12 @@
 """Tests for the native olsync client (patched project lookup + downloads)."""
 import io
+import json
 import pickle
+import ssl
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -76,23 +79,27 @@ def test_pull_extracts_downloaded_zip(tmp_path, fake_cookie):
         zf.writestr("chapters/intro.tex", b"Hello.\n")
     zip_bytes = buf.getvalue()
 
+    project_id = "1" * 24
     projects_payload = {
-        "projects": [{"_id": "ID123", "name": "MyProject", "accessLevel": "owner"}]
+        "projects": [{"_id": project_id, "name": "MyProject", "accessLevel": "owner"}]
     }
 
     def fake_get(url, **kwargs):
-        if url.endswith("/user/projects"):
-            return _FakeResp(200, projects_payload)
-        if "/download/zip" in url:
-            assert "ID123" in url
-            return _FakeResp(200, content=zip_bytes)
-        raise AssertionError(f"unexpected URL {url}")
+        assert url.endswith("/user/projects")
+        return _FakeResp(200, projects_payload)
 
-    with patch("overleaf_mcp.tools.olsync.requests.get", side_effect=fake_get):
+    def download(_session, pid):
+        assert pid == project_id
+        return olsync.ok(zip_bytes)
+
+    with (
+        patch.object(olsync.requests, "get", side_effect=fake_get),
+        patch.object(olsync, "download_project", side_effect=download),
+    ):
         r = olsync.olsync_pull(tmp_path, project_name="MyProject")
 
-    assert r.ok is True
-    assert r.data["files_extracted"] == 2
+    assert r.ok
+    assert len(r.data["completed"]) == 2
     assert (tmp_path / "main.tex").read_text() == "\\documentclass{article}\n"
     assert (tmp_path / "chapters" / "intro.tex").read_text() == "Hello.\n"
 
@@ -104,15 +111,13 @@ def test_pull_rejects_zip_slip(tmp_path, fake_cookie):
     zip_bytes = buf.getvalue()
 
     projects_payload = {
-        "projects": [{"_id": "ID1", "name": "P", "accessLevel": "owner"}]
+        "projects": [{"_id": "1" * 24, "name": "P", "accessLevel": "owner"}]
     }
 
-    def fake_get(url, **kwargs):
-        if url.endswith("/user/projects"):
-            return _FakeResp(200, projects_payload)
-        return _FakeResp(200, content=zip_bytes)
-
-    with patch("overleaf_mcp.tools.olsync.requests.get", side_effect=fake_get):
+    with (
+        patch.object(olsync.requests, "get", return_value=_FakeResp(200, projects_payload)),
+        patch.object(olsync, "download_project", return_value=olsync.ok(zip_bytes)),
+    ):
         r = olsync.olsync_pull(tmp_path, project_name="P")
     assert r.ok is False
     assert "unsafe" in r.error or "escape" in r.error
@@ -159,57 +164,122 @@ def test_push_reports_missing_cookie(tmp_path):
     assert "cookie not found" in r.error
 
 
-def test_push_uploads_each_top_level_file(tmp_path, fake_cookie, monkeypatch):
-    """End-to-end internal test with HTTP + websocket mocked at boundary."""
-    (tmp_path / "main.tex").write_bytes(b"\\documentclass{article}\n")
-    (tmp_path / "refs.bib").write_bytes(b"@article{x,title={y}}\n")
-    (tmp_path / ".DS_Store").write_bytes(b"ignore me")
-    (tmp_path / "chapters").mkdir()
-    (tmp_path / "chapters" / "intro.tex").write_bytes(b"nested\n")
+def test_legacy_push_refuses_duplicate_names(tmp_path, fake_cookie):
+    projects = [{"_id": i * 24, "name": "Duplicate"} for i in ("1", "2")]
+    with patch.object(olsync.requests, "get", return_value=_FakeResp(200, {"projects": projects})):
+        result = olsync.olsync_push(tmp_path, "Duplicate", dry_run=False)
+    assert not result.ok and "ambiguous" in result.error
 
-    projects_payload = {
-        "projects": [{"_id": "P1", "name": "MyProj", "accessLevel": "owner"}]
-    }
-    upload_calls: list[dict] = []
-    import overleaf_mcp.tools.olsync as mod
 
-    # Patch the module-level requests.get for _list_projects_json
-    monkeypatch.setattr(
-        mod.requests,
-        "get",
-        lambda *a, **k: _FakeResp(200, projects_payload),
+def test_cookie_pickle_cannot_execute_globals(tmp_path):
+    marker = tmp_path / "pickle-executed"
+
+    class Unsafe:
+        def __reduce__(self):
+            return (marker.touch, ())
+
+    cookie = tmp_path / ".olauth"
+    cookie.write_bytes(pickle.dumps({"cookie": {"overleaf_session2": Unsafe()}}))
+    result = olsync._load_auth(str(cookie), tmp_path)
+    assert not result.ok
+    assert not marker.exists()
+
+
+def test_csrf_folder_creation_and_upload_http_contract():
+    project_id = "1" * 24
+    parent_id = "2" * 24
+    folder_id = "3" * 24
+    session = Mock()
+    session.get.return_value = SimpleNamespace(
+        status_code=200, text='<meta name="ol-csrfToken" content="abc&amp;def">'
     )
-    # Patch the internal helpers directly — simpler than faking Session
-    monkeypatch.setattr(
-        mod,
-        "_fetch_fresh_csrf",
-        lambda _session, _pid: olsync.ok("FRESH_CSRF"),
-    )
-    monkeypatch.setattr(
-        mod,
-        "_fetch_project_tree",
-        lambda _session, _pid: olsync.ok({"rootFolder": [{"_id": "ROOT"}]}),
-    )
+    csrf = olsync._fetch_fresh_csrf(session, project_id)
+    assert csrf.data == "abc&def"
+    session.post.side_effect = [
+        _FakeResp(200, {"_id": folder_id, "name": "chapters"}),
+        _FakeResp(200, {"success": True, "entity_id": "4" * 24}),
+    ]
+    created = olsync._create_folder(session, project_id, csrf.data, parent_id, "chapters")
+    assert created.ok and created.data == folder_id
+    assert olsync._upload_single_file(
+        session, project_id, csrf.data, folder_id, "chapter.tex", b"latex"
+    )[0]
+    create, upload = session.post.call_args_list
+    assert create.args[0].endswith(f"/project/{project_id}/folder")
+    assert create.kwargs["json"] == {"name": "chapters", "parent_folder_id": parent_id}
+    assert upload.args[0].endswith(f"/project/{project_id}/upload")
+    assert upload.kwargs["params"] == {"folder_id": folder_id}
+    assert upload.kwargs["data"] == {"name": "chapter.tex", "relativePath": "null"}
+    assert upload.kwargs["files"]["qqfile"] == ("chapter.tex", b"latex", "application/octet-stream")
+    assert all(call.kwargs["headers"]["X-Csrf-Token"] == csrf.data for call in (create, upload))
+    assert all(call.kwargs["allow_redirects"] is False for call in (create, upload))
 
-    def fake_upload(session, project_id, csrf, folder_id, remote_name, content):
-        upload_calls.append({
-            "project_id": project_id,
-            "csrf": csrf,
-            "folder_id": folder_id,
-            "remote_name": remote_name,
-            "content": content,
-        })
-        return True, f"ent_{remote_name}"
 
-    monkeypatch.setattr(mod, "_upload_single_file", fake_upload)
+def test_upload_error_does_not_echo_request_or_response_secrets():
+    session = Mock()
+    session.post.side_effect = olsync.requests.ConnectionError("csrf-token-should-stay-private")
+    result = olsync._upload_single_file(session, "p", "token", "folder", "p.tex", b"data")
+    assert result == (False, "Overleaf upload request failed")
+    session.post.side_effect = None
+    session.post.return_value = _FakeResp(200, ["unexpected JSON"])
+    assert not olsync._upload_single_file(session, "p", "token", "folder", "p.tex", b"data")[0]
 
-    r = olsync.olsync_push(tmp_path, project_name="MyProj")
-    assert r.ok is True, r.error
-    assert r.data["files_uploaded"] == 2  # main.tex + refs.bib
-    assert "chapters/" in r.data["skipped_nested_dirs"]
-    names = {c["remote_name"] for c in upload_calls}
-    assert names == {"main.tex", "refs.bib"}
-    for c in upload_calls:
-        assert c["folder_id"] == "ROOT"
-        assert c["csrf"] == "FRESH_CSRF"
-        assert c["project_id"] == "P1"
+
+def test_socket_tree_handshake_reuses_session_cookie_and_answers_heartbeat(monkeypatch):
+    session = olsync.open_session({"cookie": {"overleaf_session2": "abc"}})
+    project_id = "1" * 24
+    handshake = Mock(return_value=SimpleNamespace(status_code=200, text="sid:20:60:websocket"))
+    monkeypatch.setattr(session, "get", handshake)
+    project = {"_id": project_id, "rootFolder": [{"_id": "2" * 24}]}
+    messages = iter(["1::", "2::", "5:::" + json.dumps({
+        "name": "joinProjectResponse", "args": [{"project": project}],
+    })])
+
+    class Socket:
+        sent = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def recv(self):
+            return next(messages)
+
+        async def send(self, message):
+            self.sent.append(message)
+
+    socket = Socket()
+    connect = Mock(return_value=socket)
+    monkeypatch.setattr(olsync.websockets, "connect", connect)
+    result = olsync._fetch_project_tree(session, project_id)
+    assert result.ok and result.data == project
+    assert handshake.call_args.kwargs["params"] == {"projectId": project_id}
+    assert connect.call_args.args[0] == "wss://www.overleaf.com/socket.io/1/websocket/sid"
+    assert connect.call_args.kwargs["additional_headers"]["Cookie"] == "overleaf_session2=abc"
+    assert socket.sent == ["2::"]
+    tls_context = connect.call_args.kwargs["ssl"]
+    assert tls_context.check_hostname and tls_context.verify_mode == ssl.CERT_REQUIRED
+
+
+def test_unexpected_socket_handshake_does_not_attempt_upgrade(monkeypatch):
+    session = Mock()
+    session.get.return_value = SimpleNamespace(status_code=200, text="<!doctype html>")
+    connect = Mock()
+    monkeypatch.setattr(olsync.websockets, "connect", connect)
+    result = olsync._fetch_project_tree(session, "1" * 24)
+    assert not result.ok
+    connect.assert_not_called()
+
+
+def test_socket_tls_uses_the_same_ca_bundle_as_requests(monkeypatch, tmp_path):
+    session = olsync.open_session({"cookie": {"overleaf_session2": "abc"}})
+    bundle = tmp_path / "overleaf-custom-ca.pem"
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(bundle))
+    factory = Mock()
+    monkeypatch.setattr(olsync.ssl, "create_default_context", factory)
+    assert olsync._websocket_tls_context(
+        session, "https://www.overleaf.com/socket.io/1/websocket/sid"
+    ) is factory.return_value
+    factory.assert_called_once_with(cafile=str(bundle))

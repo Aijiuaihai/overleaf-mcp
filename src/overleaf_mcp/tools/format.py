@@ -21,7 +21,7 @@ def _ensure_latexindent() -> ToolResult[bool]:
 
 def _run_latexindent(input_path: Path) -> str:
     result = subprocess.run(
-        ["latexindent", "-s", str(input_path)],
+        ["latexindent", str(input_path)],
         capture_output=True,
         text=True,
         timeout=30,
@@ -60,6 +60,8 @@ def format_file(project_root: Path, rel_path: str) -> ToolResult[dict[str, bool]
     try:
         before = target.read_text(encoding="utf-8")
         formatted = _run_latexindent(target)
+        if before.strip() and not formatted.strip():
+            return fail("latexindent produced empty output for a non-empty file")
         if formatted == before:
             return ok({"changed": False})
         fd, tmp_name = tempfile.mkstemp(
